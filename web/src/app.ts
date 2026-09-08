@@ -20,7 +20,7 @@ let socket: WebSocket | undefined, cid = 0, attached = '', requested = '', works
 let active = 0, maximized = 0, layout = 'tabs', reconnectTimer = 0, retry = 0;
 let appearance = readAppearance();
 document.documentElement.dataset.theme = appearance.theme;
-let creatorRef = '', ownSize = new Set<number>(), messageTimer = 0;
+let creatorRef = '', ownSize = new Set<number>(), messageTimer = 0, appearanceGeneration = 0;
 const encoder = new TextEncoder();
 const mobile = matchMedia('(max-width:700px)');
 
@@ -37,7 +37,7 @@ function request(m: Message): Promise<Message> {
 }
 function action(fn: () => Promise<unknown> | void) { return () => { try { Promise.resolve(fn()).catch(e => notice(String(e.message ?? e))); } catch (e) { notice(String(e)); } }; }
 function status(text: string, state: string) {
-  el('connection').textContent = text; el('connection').dataset.state = state; el('connection').title = text;
+  el('connection').dataset.state = state;
   document.body.classList.toggle('disconnected', state !== 'online');
   updateControls(); renderTabs();
 }
@@ -81,20 +81,24 @@ function receive(m: Message) {
       renderWorkspaceManagement();
       if (!destroyingWorkspaces && !requested && (!attached || !workspaces.some(w => w.workspaceId === attached))) {
         const query = new URLSearchParams(location.search).get('workspace');
-        const ws = workspaces.find(w => w.workspaceId === query || w.name === query);
-        if (ws) action(() => attach(ws.workspaceId, query || ws.workspaceId))();
+        const ws = workspaces.find(w => workspaceQuery(w) === query);
+        if (ws) action(() => attach(ws.workspaceId, workspaceQuery(ws)))();
         else if (query) action(async () => {
           const created = await request({type:'create-workspace', name:query});
           await attach(created.workspaceId!, query);
         })();
-        else if (workspaces[0]) action(() => attach(workspaces[0].workspaceId))();
+        else if (workspaces[0]) action(() => attach(workspaces[0].workspaceId, workspaceQuery(workspaces[0])))();
       }
       // Each new WebSocket must attach, even if the previous one had live panes.
-      if (!requested && attached && !wsAttached) action(() => attach(attached))();
+      if (!requested && attached && !wsAttached) {
+        const current = workspaces.find(w => w.workspaceId === attached);
+        action(() => attach(attached, current ? workspaceQuery(current) : undefined))();
+      }
       break;
     case 'composition':
       disposePanes(); attached = m.workspaceId || ''; requested = ''; wsAttached = true; ownSize.clear();
       if (m.theme && m.theme !== appearance.theme) {
+        appearanceGeneration++;
         appearance = {...appearance, theme:m.theme};
         document.documentElement.dataset.theme = m.theme;
       }
@@ -125,14 +129,18 @@ function receive(m: Message) {
 }
 let wsAttached = false, destroyingWorkspaces = false;
 let contextPaneId = 0;
-async function attach(id: string, query = id) {
+async function attach(id: string, query?: string) {
   if (requested) return;
   requested = id;
   try {
     await request({type:'attach', workspaceId:id});
-    const url = new URL(location.href); url.searchParams.set('workspace', query);
+    const workspace = workspaces.find(w => w.workspaceId === id);
+    const url = new URL(location.href); url.searchParams.set('workspace', query || (workspace ? workspaceQuery(workspace) : 'default'));
     history.replaceState(null, '', url);
   } catch (e) { requested = ''; throw e; }
+}
+function workspaceQuery(workspace: Workspace) {
+  return workspace.name?.trim() || 'default';
 }
 function paneName(p: PaneInfo) { return p.title || `Terminal ${p.paneId}`; }
 function button(text: string, fn: () => void, title = text) { const b = document.createElement('button'); b.textContent = text; b.title = title; b.addEventListener('click', fn); return b; }
@@ -148,9 +156,13 @@ function renderWorkspaceManagement() {
   const host=el('workspace-management');
   host.replaceChildren(...workspaces.map(workspace=>{
     const row=document.createElement('div'); row.className='workspace-row';
-    const label=document.createElement('span'); label.textContent=`${workspace.name || `Workspace ${workspace.workspaceId.slice(1)}`} · ${workspace.paneCount}`;
-    const destroy=button('Destroy',action(()=>destroyWorkspace(workspace.workspaceId)),`Destroy ${workspace.name || workspace.workspaceId}`);
-    destroy.className='danger-action'; destroy.disabled=!online(); row.append(label,destroy); return row;
+    const name=workspace.name?.trim() || 'default';
+    const label=document.createElement('span'); label.textContent=`${name} · ${workspace.paneCount}`;
+    const target=new URL(location.href); target.searchParams.set('workspace',workspaceQuery(workspace));
+    const go=document.createElement('a'); go.href=target.toString(); go.textContent='Open'; go.title=`Open ${name}`;
+    go.className='workspace-open'; if(workspaceQuery(workspace)===new URL(location.href).searchParams.get('workspace')) go.setAttribute('aria-current','page');
+    const destroy=button('Destroy',action(()=>destroyWorkspace(workspace.workspaceId)),`Destroy ${name}`);
+    destroy.className='danger-action'; destroy.disabled=!online(); row.append(label,go,destroy); return row;
   }));
 }
 function loadLayout(raw?: string) {
@@ -239,7 +251,7 @@ function ask(title: string, description: string, value?: string): Promise<string
   return new Promise(resolve=>dialog.addEventListener('close',()=>resolve(dialog.returnValue==='ok'?field.value:null),{once:true}));
 }
 async function newPane() {
-  if(!attached) { const m=await request({type:'create-workspace',name:'Workspace'});await attach(m.workspaceId!); }
+  if(!attached) { const m=await request({type:'create-workspace',name:'Workspace'});await attach(m.workspaceId!, 'Workspace'); }
   creatorRef=crypto.randomUUID(); await request({type:'create-pane',clientRef:creatorRef});
 }
 async function closeTarget(kind: string, paneId?: number) {
@@ -279,8 +291,16 @@ mobile.addEventListener('change',renderPanes);
 window.addEventListener('resize',()=>{for(const id of ownSize) fitPane(id,false);});
 window.addEventListener('focus',()=>{if(active&&online()&&wsAttached)fitPane(active,true);});
 window.addEventListener('keydown', event => {
-  if ((event.metaKey || event.ctrlKey) && event.code === 'KeyW') {
-    event.preventDefault(); event.stopImmediatePropagation(); action(newPane)();
+  if (!event.metaKey) return;
+  if (event.code === 'KeyR' && event.shiftKey) {
+    event.preventDefault(); event.stopImmediatePropagation();
+    void navigator.serviceWorker?.getRegistrations().then(registrations => Promise.all(registrations.map(registration => registration.unregister()))).finally(() => location.reload());
+    return;
+  }
+  if (event.code === 'KeyW' || event.code === 'KeyT') {
+    event.preventDefault(); event.stopImmediatePropagation();
+    if (event.code === 'KeyW' && event.shiftKey) { if (active) action(() => closeTarget('pane', active))(); }
+    else action(newPane)();
   }
 }, {capture:true});
 if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js');
@@ -300,7 +320,9 @@ function previewAppearance() {
   preview.style.backgroundColor=themes[candidate.theme].background!;preview.style.color=themes[candidate.theme].foreground!;
 }
 async function applyAppearance(value: Appearance, claim = false) {
+  const generation = ++appearanceGeneration;
   await loadFonts(value.font);
+  if (generation !== appearanceGeneration) return;
   appearance=value;document.documentElement.dataset.theme=value.theme;
   for(const p of panes.values()) {p.term.options.fontFamily=fontFamily(value.font);p.term.options.fontSize=value.size;p.term.options.theme=themes[value.theme];p.term.refresh(0,p.term.rows-1);}
   requestAnimationFrame(()=>{for(const id of ownSize)fitPane(id,false);if(claim&&active)fitPane(active,true);});

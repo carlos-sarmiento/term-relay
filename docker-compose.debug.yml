@@ -1,0 +1,19 @@
+services:
+  term-relay-debug:
+    build:
+      context: .
+      dockerfile: Dockerfile.debug
+    ports:
+      - "127.0.0.1:18321:8321"
+    volumes:
+      - ./docker/debug.toml:/etc/term-relay/debug.toml:ro
+    labels:
+      - traefik.enable=true
+      - traefik.http.routers.term-relay-debug.rule=Host(`term-relay-debug.localhost`)
+      - traefik.http.routers.term-relay-debug.entrypoints=web
+      - traefik.http.services.term-relay-debug.loadbalancer.server.port=8321
+    networks: [debug]
+
+networks:
+  debug:
+    name: term-relay-debug

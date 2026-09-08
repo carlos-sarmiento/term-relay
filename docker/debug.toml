@@ -1,0 +1,3 @@
+listen = "0.0.0.0:8321"
+public_origin = "http://term-relay-debug.localhost:18321"
+session_socket = "/tmp/term-relay/sessiond.sock"

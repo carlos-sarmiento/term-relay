@@ -94,6 +94,7 @@ func run(args []string) error {
 		return s.ListenAndServe(ctx)
 	case "serve":
 		path := flags.String("config", "", "Term Relay TOML configuration (required)")
+		devNoAuth := flags.Bool("dev-no-auth", false, "development only: disable proxy authentication")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
 		}
@@ -113,6 +114,9 @@ func run(args []string) error {
 		}
 		if cfg.SessionSocket == "" {
 			cfg.SessionSocket = defaultSocket()
+		}
+		if *devNoAuth {
+			cfg.DevNoAuth = true
 		}
 		var token []byte
 		if cfg.ProxyTokenFile != "" {

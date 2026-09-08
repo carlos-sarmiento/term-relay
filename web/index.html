@@ -13,10 +13,9 @@
     <div id="pane-tabs" role="tablist" aria-label="Terminals"></div>
     <label class="sr-only" for="layout">Terminal layout</label>
     <select id="layout" title="Terminal layout"><option value="tabs">Tabs</option><option value="columns">Side by side</option><option value="grid">Grid</option></select>
-    <span id="connection" role="status">Connecting…</span>
+    <button id="appearance-open" class="settings-button" title="Settings" aria-label="Settings"><span id="connection" role="status">Settings</span></button>
     <button id="reconnect" hidden>Reconnect</button>
     <button id="sign-in" hidden>Sign in</button>
-    <button id="appearance-open" class="icon-button" title="Appearance" aria-label="Appearance">⚙</button>
   </nav>
   <main id="panes" aria-label="Terminal panes"></main>
   <div id="empty" hidden><h1>A terminal, wherever you are.</h1><p>Open a shell here, then pick it up from any browser.</p><button id="first-pane">Open terminal</button></div>
@@ -25,7 +24,7 @@
   <dialog id="dialog"><form method="dialog"><h2 id="dialog-title"></h2><p id="dialog-description"></p><input id="dialog-input" name="terminal-name" maxlength="200" autocomplete="off" data-bwignore="true" data-1password-ignore="true" data-lpignore="true" aria-label="Terminal name"><div class="dialog-actions"><button value="cancel">Cancel</button><button id="dialog-ok" value="ok">Save</button></div></form></dialog>
   <dialog id="appearance-dialog" aria-labelledby="appearance-title">
     <form id="appearance-form">
-      <h2 id="appearance-title">Appearance</h2>
+      <h2 id="appearance-title">Settings</h2>
       <p>Saved in this browser. Applies to all your terminals without restarting them.</p>
       <section class="settings-section" aria-labelledby="workspace-management-title">
         <h3 id="workspace-management-title">Workspaces</h3>

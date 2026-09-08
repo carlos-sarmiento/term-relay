@@ -7,6 +7,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 )
 
@@ -20,6 +21,19 @@ func newVT() PaneBuffer {
 // satisfies the PaneBuffer seam.
 func TestVTBufferImplementsInterface(t *testing.T) {
 	var _ PaneBuffer = NewVTBuffer(oracleCols, oracleRows)
+}
+
+func TestVTBufferThemeResetsExplicitColors(t *testing.T) {
+	b := NewVTBufferWithTheme(80, 24, "kitty-dark")
+	b.emu.SetForegroundColor(ansi.XParseColor("#000000"))
+	b.emu.SetBackgroundColor(ansi.XParseColor("#000000"))
+	b.SetTheme("ayu-light")
+	if got := b.emu.ForegroundColor(); got != ansi.XParseColor("#5c6166") {
+		t.Fatalf("foreground after theme change = %v, want #5c6166", got)
+	}
+	if got := b.emu.BackgroundColor(); got != ansi.XParseColor("#f8f9fa") {
+		t.Fatalf("background after theme change = %v, want #f8f9fa", got)
+	}
 }
 
 // TestVTBufferNoTrim verifies that VTBuffer, feeding bytes to a headless

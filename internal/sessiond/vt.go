@@ -21,6 +21,16 @@ func themeColors(theme string) (fg, bg color.Color) {
 	return ansi.XParseColor("#e0e2e8"), ansi.XParseColor("#101418")
 }
 
+func applyTheme(emu *vt.SafeEmulator, theme string) {
+	fg, bg := themeColors(theme)
+	emu.SetDefaultForegroundColor(fg)
+	emu.SetDefaultBackgroundColor(bg)
+	// Clear any OSC 10/11 overrides a TUI may have installed so subsequent
+	// queries describe the workspace palette rather than stale process state.
+	emu.SetForegroundColor(nil)
+	emu.SetBackgroundColor(nil)
+}
+
 const (
 	// vtHistoryMax is the target retention of the per-pane scrolled-off line
 	// ring, matching the browser's xterm.js 10,000-line retention so
@@ -215,9 +225,7 @@ func NewVTBuffer(w, h int) *VTBuffer {
 
 func NewVTBufferWithTheme(w, h int, theme string) *VTBuffer {
 	emu := vt.NewSafeEmulator(w, h)
-	fg, bg := themeColors(theme)
-	emu.SetDefaultForegroundColor(fg)
-	emu.SetDefaultBackgroundColor(bg)
+	applyTheme(emu, theme)
 	// Headroom, not retention: captureScrolledOffLocked trims this back to
 	// vtEmuScrollbackKeep (== the 2000 lines this line used to set) at the end
 	// of every Write, so external readers still see exactly 2000. The large
@@ -271,11 +279,9 @@ func NewVTBufferWithTheme(w, h int, theme string) *VTBuffer {
 }
 
 func (b *VTBuffer) SetTheme(theme string) {
-	fg, bg := themeColors(theme)
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.emu.SetDefaultForegroundColor(fg)
-	b.emu.SetDefaultBackgroundColor(bg)
+	applyTheme(b.emu, theme)
 }
 
 // Read drains the emulator's internal reply pipe. When the emulator parses

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -27,6 +28,7 @@ type Config struct {
 	AllowedUsers    []string `toml:"allowed_users"`
 	// Optional defense in depth: Traefik overwrites X-Term-Relay-Proxy-Token.
 	ProxyTokenFile string `toml:"proxy_token_file"`
+	DevNoAuth      bool   `toml:"dev_no_auth"`
 	SessionSocket  string `toml:"session_socket"`
 	// Force fresh forward-auth checks for long-lived WebSockets. This is not
 	// instantaneous IdP revocation; an existing socket lasts at most this long.
@@ -50,10 +52,10 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 	}
 	// HTTP is accepted only for isolated local development with the same auth checks.
 	ip, _ := netip.ParseAddr(u.Hostname())
-	if u.Scheme != "https" && !(u.Scheme == "http" && ip.IsLoopback()) {
+	if u.Scheme != "https" && !(u.Scheme == "http" && (ip.IsLoopback() || cfg.DevNoAuth)) {
 		return nil, errors.New("public_origin must use HTTPS")
 	}
-	if len(cfg.TrustedProxyIPs) == 0 || len(cfg.AllowedUsers) == 0 || cfg.SessionSocket == "" {
+	if !cfg.DevNoAuth && (len(cfg.TrustedProxyIPs) == 0 || len(cfg.AllowedUsers) == 0) || cfg.SessionSocket == "" {
 		return nil, errors.New("trusted_proxy_ips, allowed_users and session_socket are required")
 	}
 	if cfg.MaxConnectionMinutes == 0 {
@@ -98,21 +100,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		wsOrigin.Scheme = "ws"
 	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' "+wsOrigin.String()+"; worker-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'")
-	peer, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil || !s.peers[peer.Addr().Unmap()] {
-		http.Error(w, "untrusted proxy", http.StatusForbidden)
-		return
+	if !s.cfg.DevNoAuth {
+		peer, err := netip.ParseAddrPort(r.RemoteAddr)
+		if err != nil || !s.peers[peer.Addr().Unmap()] {
+			http.Error(w, "untrusted proxy", http.StatusForbidden)
+			return
+		}
 	}
-	if r.Host != s.origin.Host {
+	if r.Host != s.origin.Host && !(s.cfg.DevNoAuth && r.Host != "") {
 		http.Error(w, "invalid host", http.StatusForbidden)
 		return
 	}
-	users := r.Header.Values("X-Forwarded-User")
-	if len(users) != 1 || !s.users[users[0]] {
-		http.Error(w, "unauthorized user", http.StatusForbidden)
-		return
+	if !s.cfg.DevNoAuth {
+		users := r.Header.Values("X-Forwarded-User")
+		if len(users) != 1 || !s.users[users[0]] {
+			http.Error(w, "unauthorized user", http.StatusForbidden)
+			return
+		}
 	}
-	if len(s.proxyToken) > 0 {
+	if !s.cfg.DevNoAuth && len(s.proxyToken) > 0 {
 		got := sha256.Sum256([]byte(r.Header.Get("X-Term-Relay-Proxy-Token")))
 		want := sha256.Sum256(s.proxyToken)
 		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
@@ -228,10 +234,12 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		var msg sessiond.Message
 		if json.Unmarshal(data, &msg) != nil || !browserMessage(&msg) {
+			log.Printf("web: rejected browser message")
 			_ = ws.Close(websocket.StatusPolicyViolation, "invalid terminal message")
 			return
 		}
-		if sessiond.WriteControl(daemon, &msg) != nil {
+		if err := sessiond.WriteControl(daemon, &msg); err != nil {
+			log.Printf("web: sessiond write failed for %s: %v", msg.Type, err)
 			return
 		}
 	}
@@ -241,11 +249,12 @@ func browserMessage(m *sessiond.Message) bool {
 	switch m.Type {
 	case sessiond.TypeListWorkspaces, sessiond.TypeCreateWorkspace, sessiond.TypeRenameWorkspace,
 		sessiond.TypeCloseWorkspace, sessiond.TypeAttach, sessiond.TypeCreatePane, sessiond.TypeRenamePane, sessiond.TypeResize,
-		sessiond.TypePaneFocus, sessiond.TypeSaveLayout, sessiond.TypeCloseIntent, sessiond.TypeCloseConfirm:
+		sessiond.TypePaneFocus, sessiond.TypeSaveLayout, sessiond.TypeSetWorkspaceTheme,
+		sessiond.TypeCloseIntent, sessiond.TypeCloseConfirm:
 	default:
 		return false
 	}
-	if len(m.Name) > 200 || len(m.Title) > 200 || len(m.Layout) > 16<<10 || len(m.WorkspaceID) > 64 || len(m.Ticket) > 256 {
+	if len(m.Name) > 200 || len(m.Title) > 200 || len(m.Layout) > 16<<10 || len(m.WorkspaceID) > 64 || len(m.Theme) > 32 || len(m.Ticket) > 256 {
 		return false
 	}
 	if m.Type == sessiond.TypeResize || m.Type == sessiond.TypePaneFocus {
