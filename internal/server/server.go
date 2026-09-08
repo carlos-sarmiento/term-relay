@@ -97,7 +97,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.origin.Scheme == "http" {
 		wsOrigin.Scheme = "ws"
 	}
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' "+wsOrigin.String()+"; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' "+wsOrigin.String()+"; worker-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'")
 	peer, err := netip.ParseAddrPort(r.RemoteAddr)
 	if err != nil || !s.peers[peer.Addr().Unmap()] {
 		http.Error(w, "untrusted proxy", http.StatusForbidden)
@@ -137,7 +137,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	default:
-		if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/assets/") && r.URL.Path != "/favicon.svg" {
+		if r.URL.Path != "/" && !strings.HasPrefix(r.URL.Path, "/assets/") && r.URL.Path != "/favicon.svg" && r.URL.Path != "/manifest.webmanifest" && r.URL.Path != "/sw.js" && r.URL.Path != "/icon-192.png" && r.URL.Path != "/icon-512.png" {
 			http.NotFound(w, r)
 			return
 		}
@@ -240,7 +240,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 func browserMessage(m *sessiond.Message) bool {
 	switch m.Type {
 	case sessiond.TypeListWorkspaces, sessiond.TypeCreateWorkspace, sessiond.TypeRenameWorkspace,
-		sessiond.TypeAttach, sessiond.TypeCreatePane, sessiond.TypeRenamePane, sessiond.TypeResize,
+		sessiond.TypeCloseWorkspace, sessiond.TypeAttach, sessiond.TypeCreatePane, sessiond.TypeRenamePane, sessiond.TypeResize,
 		sessiond.TypePaneFocus, sessiond.TypeSaveLayout, sessiond.TypeCloseIntent, sessiond.TypeCloseConfirm:
 	default:
 		return false

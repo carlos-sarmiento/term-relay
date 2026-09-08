@@ -14,6 +14,7 @@ type Workspace struct {
 	ClientRef  string            // client-minted optimistic-create correlation id; "" when none
 	Panes      map[int]*Pane     // keyed by workspace-local pane id
 	Layouts    map[string]string // breakpoint label -> opaque dockview layout JSON
+	Theme      string            // canonical terminal palette shared by all clients
 	nextPaneID int
 
 	// generation identifies this workspace instance even if an id were ever
@@ -64,6 +65,7 @@ func (r *Registry) addWorkspaceLocked(name, clientRef string) string {
 		ClientRef:  clientRef,
 		Panes:      make(map[int]*Pane),
 		Layouts:    make(map[string]string),
+		Theme:      DefaultTheme,
 		generation: r.nextWorkspaceGeneration,
 	}
 	return id
@@ -111,6 +113,17 @@ func (r *Registry) List() []WorkspaceInfo {
 		return out[i].WorkspaceID < out[j].WorkspaceID
 	})
 	return out
+}
+
+func (r *Registry) SetTheme(id, theme string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ws, ok := r.workspaces[id]
+	if !ok || !ValidTheme(theme) {
+		return false
+	}
+	ws.Theme = theme
+	return true
 }
 
 // AllocPaneID reserves and returns the next workspace-local pane id (starting at
@@ -275,8 +288,9 @@ func (r *Registry) removePaneLocked(wsID string, paneID int) (*Pane, int, bool) 
 // invoke them after the registry lock is released. Used only by the
 // session-restore snapshot writer (see snapshot.go).
 type workspaceLiveView struct {
-	ID   string
-	Name string
+	ID    string
+	Name  string
+	Theme string
 
 	Layout map[string]string
 	Panes  []*Pane
@@ -317,7 +331,7 @@ func (r *Registry) snapshotView() []workspaceLiveView {
 			layout[k] = v
 		}
 
-		out = append(out, workspaceLiveView{ID: id, Name: ws.Name, Layout: layout, Panes: panes})
+		out = append(out, workspaceLiveView{ID: id, Name: ws.Name, Theme: ws.Theme, Layout: layout, Panes: panes})
 	}
 	return out
 }

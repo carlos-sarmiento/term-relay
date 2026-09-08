@@ -22,19 +22,20 @@ const (
 // docs/plans/2026-06-01-session-persistence-design.md) and must never change.
 const (
 	// Requests (client -> daemon).
-	TypeCreateWorkspace = "create-workspace"
-	TypeListWorkspaces  = "list-workspaces"
-	TypeRenameWorkspace = "rename-workspace"
-	TypeCloseWorkspace  = "close-workspace"
-	TypeAttach          = "attach"
-	TypeCreatePane      = "create-pane"
-	TypeClosePane       = "close-pane"
-	TypeResize          = "resize"
-	TypePaneFocus       = "pane-focus"
-	TypeRenamePane      = "rename-pane"
-	TypeSaveLayout      = "save-layout"
-	TypeScreenSnapshot  = "screen-snapshot"
-	TypeGetLayout       = "get-layout"
+	TypeCreateWorkspace   = "create-workspace"
+	TypeListWorkspaces    = "list-workspaces"
+	TypeRenameWorkspace   = "rename-workspace"
+	TypeCloseWorkspace    = "close-workspace"
+	TypeAttach            = "attach"
+	TypeCreatePane        = "create-pane"
+	TypeClosePane         = "close-pane"
+	TypeResize            = "resize"
+	TypePaneFocus         = "pane-focus"
+	TypeRenamePane        = "rename-pane"
+	TypeSaveLayout        = "save-layout"
+	TypeScreenSnapshot    = "screen-snapshot"
+	TypeGetLayout         = "get-layout"
+	TypeSetWorkspaceTheme = "set-workspace-theme"
 
 	// Replies (daemon -> client, echo request cid).
 	TypeWorkspaceCreated     = "workspace-created"
@@ -54,6 +55,7 @@ const (
 	TypeLayoutCommand    = "layout-command" // relay layout mutation to browser clients
 	TypeShellPrompt      = "shell-prompt"   // OSC 133 prompt/command lifecycle
 	TypePaneResized      = "pane-resized"   // broadcast: canonical PTY size changed
+	TypeWorkspaceTheme   = "workspace-theme"
 
 	// Error envelope.
 	TypeError = "error"
@@ -243,6 +245,7 @@ type Message struct {
 	ExitCode int        `json:"exitCode,omitempty"` // OSC 133 command exit code
 	Cursor   *CursorPos `json:"cursor,omitempty"`   // cursor {row,col} for screen snapshot
 	ASCII    string     `json:"ascii,omitempty"`    // ASCII layout diagram, get-layout result
+	Theme    string     `json:"theme,omitempty"`    // canonical terminal palette name
 
 	// Real process exit fields (pane-closed only, process-exit-driven close).
 	// ProcessExitCode is a pointer so 0 (a normal successful exit) is

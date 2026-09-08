@@ -15,6 +15,7 @@ type recoveryState struct {
 }
 type recoveryWorkspace struct {
 	Name    string            `json:"name"`
+	Theme   string            `json:"theme,omitempty"`
 	Layouts map[string]string `json:"layouts"`
 	Panes   []recoveryPane    `json:"panes"`
 }
@@ -33,7 +34,7 @@ func (s *Server) Save(path string) error {
 	defer s.saveMu.Unlock()
 	state := recoveryState{Version: 1}
 	for _, ws := range s.reg.snapshotView() {
-		w := recoveryWorkspace{Name: ws.Name, Layouts: ws.Layout}
+		w := recoveryWorkspace{Name: ws.Name, Theme: ws.Theme, Layouts: ws.Layout}
 		for _, p := range ws.Panes {
 			info := p.Info()
 			cwd, _, _ := foregroundCwdArgv(p.activitySnapshot().pid)
@@ -113,6 +114,9 @@ func (s *Server) restoreShells() error {
 	}
 	for _, ws := range s.recovery.Workspaces {
 		id := s.reg.AddWorkspace(ws.Name, "")
+		if ValidTheme(ws.Theme) {
+			s.reg.SetTheme(id, ws.Theme)
+		}
 		for key, value := range ws.Layouts {
 			s.reg.SaveLayout(id, key, value)
 		}
@@ -124,8 +128,13 @@ func (s *Server) restoreShells() error {
 			}
 			localID, _ := s.reg.AllocPaneID(id)
 			ready := make(chan struct{})
-			p, err := NewPane(localID, nil, saved.Cols, saved.Rows, nil, nil,
+			theme := DefaultTheme
+			if ValidTheme(ws.Theme) {
+				theme = ws.Theme
+			}
+			p, err := newPane(localID, nil, saved.Cols, saved.Rows, nil, nil,
 				func(n, code int, ms int64) { <-ready; s.handlePaneExit(id, n, code, ms) }, nil, saved.Cwd,
+				theme,
 				func(data []byte, commit func()) { <-ready; s.publishOutput(id, localID, data, commit) })
 			if err != nil {
 				close(ready)

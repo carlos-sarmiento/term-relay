@@ -49,12 +49,12 @@ identity provider.
 
 ## Compact controls and appearance
 
-The workspace row holds workspace tabs, rename/close actions at the selected
-tab's edge, **+ Workspace**, layout, connection status, and **Appearance** (⚙).
-The next row combines terminal tabs (with close buttons), **+ Terminal**,
-**Rename**, and expand/restore. There are no separate page/pane headers,
-footer, outer terminal gutters, or Disconnect button. The terminal text keeps
-its inner padding. Close the browser tab to detach without stopping a shell.
+The single toolbar holds terminal tabs, an inline rename button, a close button,
+the new-terminal **+**, layout, connection status, and **Appearance** (⚙).
+Select a workspace only by opening the URL with its `?workspace=` query
+parameter. There are no separate page/pane headers, footer, outer terminal
+gutters, or Disconnect button. The terminal text keeps its inner padding. Close
+the browser tab to detach without stopping a shell.
 
 Appearance settings change the font family, size (8–32 px), and theme for every
 terminal in that browser. Settings persist through refresh/reconnection and
@@ -128,8 +128,8 @@ selection/copy/paste remains available. Terminal names render as text.
 ## Scope and maintenance
 
 The frontend is intentionally small and has been rebuilt around the retained
-daemon protocol. Upstream drag-and-drop docking, PWA/offline caching,
-mobile native apps and service installers are outside this fork's scope.
+daemon protocol. Upstream drag-and-drop docking, mobile native apps, and service
+installers are outside this fork's scope.
 
 Treat upstream changes as individually reviewed patches. The fork's remote
 is `https://github.com/carlos-sarmiento/term-relay.git`.

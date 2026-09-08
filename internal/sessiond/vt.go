@@ -2,12 +2,24 @@ package sessiond
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 	"sync"
 
 	"github.com/charmbracelet/x/ansi"
 	"github.com/charmbracelet/x/vt"
 )
+
+const DefaultTheme = "kitty-dark"
+
+func ValidTheme(theme string) bool { return theme == "kitty-dark" || theme == "ayu-light" }
+
+func themeColors(theme string) (fg, bg color.Color) {
+	if theme == "ayu-light" {
+		return ansi.XParseColor("#5c6166"), ansi.XParseColor("#f8f9fa")
+	}
+	return ansi.XParseColor("#e0e2e8"), ansi.XParseColor("#101418")
+}
 
 const (
 	// vtHistoryMax is the target retention of the per-pane scrolled-off line
@@ -198,7 +210,14 @@ func (b *VTBuffer) captureMainScreenSnapshot() {
 // scrollback. The 2000-line budget is comparable to the old RawBuffer's ~1 MiB
 // byte ring.
 func NewVTBuffer(w, h int) *VTBuffer {
+	return NewVTBufferWithTheme(w, h, DefaultTheme)
+}
+
+func NewVTBufferWithTheme(w, h int, theme string) *VTBuffer {
 	emu := vt.NewSafeEmulator(w, h)
+	fg, bg := themeColors(theme)
+	emu.SetDefaultForegroundColor(fg)
+	emu.SetDefaultBackgroundColor(bg)
 	// Headroom, not retention: captureScrolledOffLocked trims this back to
 	// vtEmuScrollbackKeep (== the 2000 lines this line used to set) at the end
 	// of every Write, so external readers still see exactly 2000. The large
@@ -249,6 +268,14 @@ func NewVTBuffer(w, h int) *VTBuffer {
 		},
 	})
 	return b
+}
+
+func (b *VTBuffer) SetTheme(theme string) {
+	fg, bg := themeColors(theme)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.emu.SetDefaultForegroundColor(fg)
+	b.emu.SetDefaultBackgroundColor(bg)
 }
 
 // Read drains the emulator's internal reply pipe. When the emulator parses

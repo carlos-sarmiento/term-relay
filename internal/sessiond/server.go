@@ -194,6 +194,11 @@ func (s *Server) unsubscribeLocked(c *conn) {
 func (s *Server) attachConn(c *conn, wsID string, cid uint64, breakpoint string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	ws, _ := s.reg.Get(wsID)
+	theme := DefaultTheme
+	if ws != nil && ValidTheme(ws.Theme) {
+		theme = ws.Theme
+	}
 
 	// Always replay the full retained buffer — no delta tracking.
 	// TotalSeq = len(replayBytes) so the client knows exactly how many bytes
@@ -236,6 +241,7 @@ func (s *Server) attachConn(c *conn, wsID string, cid uint64, breakpoint string)
 		WorkspaceID: wsID,
 		Panes:       paneInfos,
 		Layout:      s.reg.Layout(wsID, breakpoint),
+		Theme:       theme,
 	})
 
 	// (2) replay frames before going live.
@@ -423,6 +429,24 @@ func (c *conn) handle(msg Message) {
 		} else {
 			c.replyError(msg.CID, CodeUnknownWorkspace, "unknown workspace")
 		}
+	case TypeSetWorkspaceTheme:
+		if !ValidTheme(msg.Theme) {
+			c.replyError(msg.CID, "invalid-theme", "invalid workspace theme")
+			return
+		}
+		ws, ok := c.srv.reg.Get(msg.WorkspaceID)
+		if !ok || !c.srv.reg.SetTheme(msg.WorkspaceID, msg.Theme) {
+			c.replyError(msg.CID, CodeUnknownWorkspace, "unknown workspace")
+			return
+		}
+		for _, p := range ws.Panes {
+			if vb, ok := p.buf.(*VTBuffer); ok {
+				vb.SetTheme(msg.Theme)
+			}
+		}
+		c.reply(&Message{Type: TypeOK, CID: msg.CID})
+		c.srv.broadcast(msg.WorkspaceID, &Message{Type: TypeWorkspaceTheme, WorkspaceID: msg.WorkspaceID, Theme: msg.Theme})
+		c.srv.broadcastWorkspaceList()
 	case TypeCloseWorkspace:
 		c.closeWorkspace(msg)
 	case TypeCloseIntent:
@@ -624,7 +648,12 @@ func (c *conn) createPane(msg Message) {
 		m.PaneID = id
 		c.srv.broadcast(wsID, m)
 	}
-	p, err := NewPane(
+	ws, _ := c.srv.reg.Get(wsID)
+	theme := DefaultTheme
+	if ws != nil && ValidTheme(ws.Theme) {
+		theme = ws.Theme
+	}
+	p, err := newPane(
 		localID,
 		msg.Cmd,
 		cols, rows,
@@ -638,6 +667,7 @@ func (c *conn) createPane(msg Message) {
 		},
 		onPromptFn, // stored before readLoop starts — eliminates OSC 133 race
 		"",         // cwd: no override for a live-created pane — today's forced-$HOME behavior
+		theme,
 		func(data []byte, commit func()) { <-ready; c.srv.publishOutput(wsID, localID, data, commit) },
 	)
 	if err != nil {

@@ -6,11 +6,11 @@
   <meta name="color-scheme" content="dark light">
   <title>Term Relay</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.webmanifest">
 </head>
 <body>
-  <nav class="workspace-bar" aria-label="Workspaces">
-    <div id="workspaces"></div>
-    <button id="new-workspace" title="Create workspace">+ Workspace</button>
+  <nav class="terminal-bar" aria-label="Terminal controls">
+    <div id="pane-tabs" role="tablist" aria-label="Terminals"></div>
     <label class="sr-only" for="layout">Terminal layout</label>
     <select id="layout" title="Terminal layout"><option value="tabs">Tabs</option><option value="columns">Side by side</option><option value="grid">Grid</option></select>
     <span id="connection" role="status">Connecting…</span>
@@ -18,28 +18,24 @@
     <button id="sign-in" hidden>Sign in</button>
     <button id="appearance-open" class="icon-button" title="Appearance" aria-label="Appearance">⚙</button>
   </nav>
-  <div class="terminal-bar" aria-label="Terminal controls">
-    <div id="pane-tabs" role="tablist" aria-label="Terminals"></div>
-    <div class="terminal-actions">
-      <button id="new-pane">+ Terminal</button>
-      <button id="rename-pane" title="Rename the selected terminal">Rename</button>
-      <button id="expand-pane" title="Expand or restore the selected terminal" aria-label="Expand or restore terminal">↗</button>
-    </div>
-  </div>
   <main id="panes" aria-label="Terminal panes"></main>
   <div id="empty" hidden><h1>A terminal, wherever you are.</h1><p>Open a shell here, then pick it up from any browser.</p><button id="first-pane">Open terminal</button></div>
   <div id="message" role="alert" hidden></div>
-  <dialog id="dialog"><form method="dialog"><h2 id="dialog-title"></h2><p id="dialog-description"></p><input id="dialog-input" maxlength="200" aria-label="Name"><div class="dialog-actions"><button value="cancel">Cancel</button><button id="dialog-ok" value="ok">Save</button></div></form></dialog>
+  <div id="tab-context-menu" role="menu" hidden><button id="tab-menu-rename" role="menuitem">Rename terminal</button><button id="tab-menu-close" role="menuitem">Close terminal</button></div>
+  <dialog id="dialog"><form method="dialog"><h2 id="dialog-title"></h2><p id="dialog-description"></p><input id="dialog-input" name="terminal-name" maxlength="200" autocomplete="off" data-bwignore="true" data-1password-ignore="true" data-lpignore="true" aria-label="Terminal name"><div class="dialog-actions"><button value="cancel">Cancel</button><button id="dialog-ok" value="ok">Save</button></div></form></dialog>
   <dialog id="appearance-dialog" aria-labelledby="appearance-title">
     <form id="appearance-form">
       <h2 id="appearance-title">Appearance</h2>
       <p>Saved in this browser. Applies to all your terminals without restarting them.</p>
+      <section class="settings-section" aria-labelledby="workspace-management-title">
+        <h3 id="workspace-management-title">Workspaces</h3>
+        <div id="workspace-management"></div>
+      </section>
       <label for="appearance-theme">Theme</label>
       <select id="appearance-theme"><option value="kitty-dark">Kitty dark</option><option value="ayu-light">Ayu light</option></select>
       <label for="appearance-font">Terminal font</label>
-      <input id="appearance-font" list="font-families" maxlength="100" required autocomplete="off" spellcheck="false" aria-describedby="font-help">
-      <datalist id="font-families"><option value="Hack Nerd Font Mono"></option><option value="monospace"></option><option value="JetBrains Mono"></option><option value="Noto Sans Mono"></option><option value="DejaVu Sans Mono"></option></datalist>
-      <small id="font-help">Hack Nerd Font Mono is included, with icons. Other families must be installed on this computer; missing glyphs fall back to Hack. Use “monospace” for the browser default.</small>
+      <select id="appearance-font" required aria-describedby="font-help"><option value="Hack Nerd Font Mono">Hack Nerd Font Mono</option><option value="monospace">Browser default monospace</option></select>
+      <small id="font-help">Hack Nerd Font Mono is included, with icons. Installed monospaced fonts appear here when your browser permits local-font access; missing glyphs fall back to Hack.</small>
       <small><a href="/assets/licenses/hack.txt" target="_blank" rel="noopener">Hack license</a> · <a href="/assets/licenses/nerd-fonts.txt" target="_blank" rel="noopener">Nerd Fonts license</a> · <a href="/assets/licenses/ayu.txt" target="_blank" rel="noopener">Ayu license</a></small>
       <label for="appearance-size">Font size (px)</label>
       <input id="appearance-size" type="number" min="8" max="32" step="1" required>

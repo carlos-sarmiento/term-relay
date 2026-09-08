@@ -38,12 +38,11 @@ try {
   await sees(pageA,'relay_fullscreen');await pageB.reload();await sees(pageB,'relay_fullscreen');
   await pageB.locator('.xterm-helper-textarea').first().focus();await pageB.keyboard.press('x');await sees(pageA,'relay_key_received');
   await pageB.keyboard.press('q');await type(pageB,"printf 'tui_%s\\n' exited");await sees(pageB,'tui_exited');await sees(pageA,'tui_exited');
-  await pageA.getByRole('button',{name:'+ Terminal',exact:true}).click();await pageA.waitForFunction(()=>document.querySelectorAll('.pane').length===2);
+  await pageA.getByRole('button',{name:'New terminal',exact:true}).click();await pageA.waitForFunction(()=>document.querySelectorAll('.pane').length===2);
   await pageB.waitForFunction(()=>document.querySelectorAll('.pane').length===2);
   await pageA.locator('#layout').selectOption('columns');await pageB.waitForFunction(()=>document.querySelector('#layout').value==='columns');
-  await pageA.getByRole('tab').first().click();await pageA.locator('#rename-pane').click();await pageA.locator('#dialog-input').fill('<img src=x onerror=alert(1)>');await pageA.locator('#dialog-ok').click();
+  await pageA.getByRole('tab').first().click();await pageA.locator('.terminal-tab').first().getByRole('button',{name:/Rename terminal/}).click();await pageA.locator('#dialog-input').fill('<img src=x onerror=alert(1)>');await pageA.locator('#dialog-ok').click();
   await pageB.getByRole('tab',{name:'<img src=x onerror=alert(1)>',exact:true}).waitFor();assert.equal(await pageA.locator('#pane-tabs img').count(),0);
-  await pageA.locator('#expand-pane').click();assert.equal(await pageA.locator('.pane:not([hidden])').count(),1);await pageA.locator('#expand-pane').click();assert.equal(await pageA.locator('.pane:not([hidden])').count(),2);
   // Closing a browser replaces the removed Disconnect button; sessions persist.
   await pageA.goto('about:blank');
   await type(pageB,"printf 'still_%s\\n' alive");await sees(pageB,'still_alive');
@@ -73,14 +72,15 @@ try {
   // A newly selected narrow client controls the PTY size; the observer follows it.
   await type(pageB,'stty size');
   await pageB.waitForTimeout(250);
-  await pageA.getByRole('button',{name:'+ Workspace',exact:true}).click();await pageA.locator('#dialog-input').fill('Builds');await pageA.locator('#dialog-ok').click();
-  await pageA.getByRole('button',{name:'Builds · 1',exact:true}).waitFor();
-  await pageA.locator('.pane').waitFor();await type(pageA,"printf 'isolated_%s\\n' workspace");await sees(pageA,'isolated_workspace');
-  await pageB.getByRole('button',{name:'Builds · 1',exact:true}).click();await sees(pageB,'isolated_workspace');
-  await mkdir('test-results',{recursive:true});await pageA.screenshot({path:'test-results/desktop.png',fullPage:true});await pageB.screenshot({path:'test-results/mobile.png',fullPage:true});
-  await pageA.getByRole('button',{name:'Close workspace',exact:true}).click();await pageA.locator('#dialog-ok').click();
-  await pageA.waitForFunction(()=>!document.querySelector('#workspaces').textContent.includes('Builds'));
-  await pageB.waitForFunction(()=>!document.querySelector('#workspaces').textContent.includes('Builds'));
+  await pageA.getByRole('button',{name:'+ Workspace',exact:true}).click();await pageA.locator('#dialog-input').fill('Builds');
+  const workspacePagePromise=a.waitForEvent('page');await pageA.locator('#dialog-ok').click();const workspacePage=await workspacePagePromise;
+  await workspacePage.getByText('Connected',{exact:true}).waitFor();await workspacePage.locator('.pane').waitFor();
+  await type(workspacePage,"printf 'isolated_%s\\n' workspace");await sees(workspacePage,'isolated_workspace');
+  const buildsOption=pageB.locator('#workspace-select option').filter({hasText:'Builds'});await buildsOption.waitFor();await pageB.locator('#workspace-select').selectOption({label:/Builds/});await sees(pageB,'isolated_workspace');
+  await mkdir('test-results',{recursive:true});await workspacePage.screenshot({path:'test-results/desktop.png',fullPage:true});await pageB.screenshot({path:'test-results/mobile.png',fullPage:true});
+  await workspacePage.getByRole('button',{name:'Close workspace',exact:true}).click();await workspacePage.locator('#dialog-ok').click();
+  await workspacePage.waitForFunction(()=>!document.querySelector('#workspace-select')?.textContent.includes('Builds'));
+  await pageB.waitForFunction(()=>![...document.querySelectorAll('#workspace-select option')].some(option=>option.textContent.includes('Builds')));
   assert.deepEqual(errors,[]);
   // Invalid persisted values safely return to bundled defaults.
   await pageA.evaluate(()=>localStorage.setItem('term-relay.appearance','{"font":"<script>","size":999,"theme":"evil"}'));

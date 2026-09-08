@@ -7,10 +7,12 @@ interface Workspace { workspaceId: string; name?: string; paneCount: number }
 interface PaneInfo { paneId: number; title?: string; cols?: number; rows?: number; totalSeq?: number; clientRef?: string }
 interface Message extends Partial<PaneInfo> {
   type: string; cid?: number; workspaceId?: string; name?: string; workspaces?: Workspace[];
-  panes?: PaneInfo[]; layout?: string; error?: string; targetKind?: string; ticket?: string;
+  panes?: PaneInfo[]; layout?: string; theme?: Appearance['theme']; error?: string; targetKind?: string; ticket?: string;
   closeStatus?: string; busyCount?: number; unknownCount?: number;
 }
 interface Pane { info: PaneInfo; root: HTMLElement; host: HTMLElement; term: Terminal; fit: FitAddon; replay: number; pending: number; observer: ResizeObserver }
+interface LocalFontData { family: string; fullName: string; style: string }
+declare global { interface Window { queryLocalFonts?: () => Promise<LocalFontData[]> } }
 const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const panes = new Map<number, Pane>();
 const pending = new Map<number, { resolve: (m: Message) => void; reject: (e: Error) => void; timer: number }>();
@@ -37,13 +39,11 @@ function action(fn: () => Promise<unknown> | void) { return () => { try { Promis
 function status(text: string, state: string) {
   el('connection').textContent = text; el('connection').dataset.state = state; el('connection').title = text;
   document.body.classList.toggle('disconnected', state !== 'online');
-  updateControls(); renderWorkspaces(); renderTabs();
+  updateControls(); renderTabs();
 }
 function updateControls() {
-  for (const id of ['new-workspace','new-pane','first-pane']) el<HTMLButtonElement>(id).disabled = !online();
+  el<HTMLButtonElement>('first-pane').disabled = !online();
   el<HTMLSelectElement>('layout').disabled = !online() || !attached;
-  for (const id of ['rename-pane','expand-pane']) el<HTMLButtonElement>(id).disabled = !online() || !panes.has(active);
-  el('expand-pane').setAttribute('aria-pressed', String(maximized !== 0));
 }
 function connect() {
   clearTimeout(reconnectTimer); status('Connecting…', 'offline');
@@ -77,21 +77,33 @@ function connect() {
 function receive(m: Message) {
   switch (m.type) {
     case 'workspace-list':
-      workspaces = m.workspaces || []; renderWorkspaces();
-      if (!requested && (!attached || !workspaces.some(w => w.workspaceId === attached))) {
-        let saved: string | null = null; try { saved = localStorage.getItem('term-relay.workspace'); } catch { /* Storage can be disabled. */ }
-        const ws = workspaces.find(w => w.workspaceId === attached || w.workspaceId === saved) || workspaces[0];
-        if (ws) action(() => attach(ws.workspaceId))();
+      workspaces = m.workspaces || [];
+      renderWorkspaceManagement();
+      if (!destroyingWorkspaces && !requested && (!attached || !workspaces.some(w => w.workspaceId === attached))) {
+        const query = new URLSearchParams(location.search).get('workspace');
+        const ws = workspaces.find(w => w.workspaceId === query || w.name === query);
+        if (ws) action(() => attach(ws.workspaceId, query || ws.workspaceId))();
+        else if (query) action(async () => {
+          const created = await request({type:'create-workspace', name:query});
+          await attach(created.workspaceId!, query);
+        })();
+        else if (workspaces[0]) action(() => attach(workspaces[0].workspaceId))();
       }
       // Each new WebSocket must attach, even if the previous one had live panes.
       if (!requested && attached && !wsAttached) action(() => attach(attached))();
       break;
     case 'composition':
       disposePanes(); attached = m.workspaceId || ''; requested = ''; wsAttached = true; ownSize.clear();
-      try { localStorage.setItem('term-relay.workspace', attached); } catch { /* Keep working without persistence. */ }
+      if (m.theme && m.theme !== appearance.theme) {
+        appearance = {...appearance, theme:m.theme};
+        document.documentElement.dataset.theme = m.theme;
+      }
       loadLayout(m.layout);
       for (const info of m.panes || []) addPane(info);
-      active = panes.keys().next().value || 0; maximized = 0; renderPanes(); renderWorkspaces(); break;
+      active = panes.keys().next().value || 0; maximized = 0; renderPanes(); break;
+    case 'workspace-theme':
+      if (m.workspaceId === attached && m.theme && m.theme !== appearance.theme) void applyAppearance({...appearance, theme:m.theme});
+      break;
     case 'pane-added':
       if (m.workspaceId !== attached || m.paneId === undefined) break;
       addPane(m as PaneInfo); renderPanes();
@@ -107,33 +119,38 @@ function receive(m: Message) {
       const p = panes.get(m.paneId!); if (p && m.cols && m.rows) { ownSize.delete(m.paneId!); p.term.resize(m.cols, m.rows); } break;
     }
     case 'layout-saved': if (m.workspaceId === attached) { loadLayout(m.layout); renderPanes(); } break;
-    case 'workspace-closed': if (m.workspaceId === attached) { attached = ''; wsAttached = false; disposePanes(); renderPanes(); renderWorkspaces(); } break;
+    case 'workspace-closed': if (m.workspaceId === attached) { attached = ''; wsAttached = false; disposePanes(); renderPanes(); } break;
     case 'error': if (!m.cid) notice(m.error || 'Terminal error'); break;
   }
 }
-let wsAttached = false;
-async function attach(id: string) {
+let wsAttached = false, destroyingWorkspaces = false;
+let contextPaneId = 0;
+async function attach(id: string, query = id) {
   if (requested) return;
   requested = id;
-  try { await request({type:'attach', workspaceId:id}); } catch (e) { requested = ''; throw e; }
+  try {
+    await request({type:'attach', workspaceId:id});
+    const url = new URL(location.href); url.searchParams.set('workspace', query);
+    history.replaceState(null, '', url);
+  } catch (e) { requested = ''; throw e; }
 }
 function paneName(p: PaneInfo) { return p.title || `Terminal ${p.paneId}`; }
 function button(text: string, fn: () => void, title = text) { const b = document.createElement('button'); b.textContent = text; b.title = title; b.addEventListener('click', fn); return b; }
-function renderWorkspaces() {
-  el('workspaces').replaceChildren(...workspaces.map(w => {
-    const name = w.name || `Workspace ${w.workspaceId.slice(1)}`;
-    const group = document.createElement('div'); group.className='workspace-tab';
-    const b = button(`${name} · ${w.paneCount}`, action(() => attach(w.workspaceId)));
-    b.className='workspace-select'; b.disabled=!online(); b.setAttribute('aria-current', String(w.workspaceId === attached)); group.append(b);
-    if(w.workspaceId===attached) {
-      const actions=document.createElement('div'); actions.className='workspace-actions';
-      const rename=button('✎',action(async()=>{const name=await ask('Rename workspace','',w.name||'');if(name!==null)await request({type:'rename-workspace',workspaceId:w.workspaceId,name});}),'Rename workspace');
-      rename.setAttribute('aria-label','Rename workspace'); rename.className='icon-button'; rename.disabled=!online();
-      const close=button('×',action(()=>closeTarget('workspace')),'Close workspace');
-      close.setAttribute('aria-label','Close workspace'); close.className='icon-button close'; close.disabled=!online();
-      actions.append(rename,close);group.append(actions);
-    }
-    return group;
+function hideTabMenu() { el('tab-context-menu').hidden = true; contextPaneId = 0; }
+function showTabMenu(event: MouseEvent, paneId: number) {
+  event.preventDefault(); event.stopPropagation(); contextPaneId = paneId;
+  const menu=el('tab-context-menu'); menu.hidden=false;
+  const width=menu.offsetWidth, height=menu.offsetHeight;
+  menu.style.left=`${Math.min(event.clientX,innerWidth-width-8)}px`;
+  menu.style.top=`${Math.min(event.clientY,innerHeight-height-8)}px`;
+}
+function renderWorkspaceManagement() {
+  const host=el('workspace-management');
+  host.replaceChildren(...workspaces.map(workspace=>{
+    const row=document.createElement('div'); row.className='workspace-row';
+    const label=document.createElement('span'); label.textContent=`${workspace.name || `Workspace ${workspace.workspaceId.slice(1)}`} · ${workspace.paneCount}`;
+    const destroy=button('Destroy',action(()=>destroyWorkspace(workspace.workspaceId)),`Destroy ${workspace.name || workspace.workspaceId}`);
+    destroy.className='danger-action'; destroy.disabled=!online(); row.append(label,destroy); return row;
   }));
 }
 function loadLayout(raw?: string) {
@@ -141,20 +158,27 @@ function loadLayout(raw?: string) {
   el<HTMLSelectElement>('layout').value = layout;
 }
 function renderTabs() {
-  el('pane-tabs').replaceChildren(...[...panes.values()].map(p => {
+  const tabs = [...panes.values()].map(p => {
     const group=document.createElement('div');group.className='terminal-tab';
+    group.addEventListener('contextmenu', event=>showTabMenu(event,p.info.paneId));
     const b = button(paneName(p.info), () => activate(p.info.paneId, true));
     b.className='terminal-select'; b.disabled=!online();
     b.setAttribute('role','tab'); b.setAttribute('aria-selected', String(active === p.info.paneId)); b.setAttribute('aria-controls', `pane-${p.info.paneId}`);
     const close=button('×',action(()=>closeTarget('pane',p.info.paneId)),`Close ${paneName(p.info)}`);
     close.className='icon-button close';close.setAttribute('aria-label',`Close terminal ${p.info.paneId}`);close.disabled=!online();
-    group.append(b,close);return group;
-  }));
+    const rename=button('✎',action(async()=>{const name=await ask('Rename terminal','Give this terminal a name.',p.info.title||'');if(name!==null)await request({type:'rename-pane',paneId:p.info.paneId,name});}),'Rename terminal');
+    rename.className='icon-button';rename.setAttribute('aria-label',`Rename ${paneName(p.info)}`);rename.disabled=!online();
+    group.append(b,rename,close);return group;
+  });
+  const add = button('+', action(newPane), 'New terminal');
+  add.className = 'new-tab'; add.setAttribute('aria-label', 'New terminal'); add.disabled = !online();
+  el('pane-tabs').replaceChildren(...tabs, add);
 }
 function renderPanes() {
   if (!panes.has(active)) active = panes.keys().next().value || 0;
   if (!panes.has(maximized)) maximized = 0;
   const single = mobile.matches || layout === 'tabs' || maximized !== 0;
+  el('panes').classList.toggle('single-pane', single);
   const count = panes.size, columns = layout === 'columns' ? count : Math.ceil(Math.sqrt(count));
   el('panes').style.gridTemplateColumns = `repeat(${single ? 1 : Math.max(1, columns)},minmax(0,1fr))`;
   el('panes').style.gridTemplateRows = single ? '1fr' : `repeat(${Math.max(1,Math.ceil(count / Math.max(1,columns)))},minmax(120px,1fr))`;
@@ -225,26 +249,52 @@ async function closeTarget(kind: string, paneId?: number) {
     if(confirmed!==null) {const result=await request({type:'close-confirm',ticket:outcome.ticket});if(result.closeStatus!=='closed') notice('Terminal activity changed. Review it and try closing again.');}
   } else if(outcome.closeStatus==='failed') notice(outcome.error||'Could not close terminal');
 }
-el('new-workspace').onclick=action(async()=>{const name=await ask('New workspace','Group related terminals in a workspace.','');if(name===null)return;const m=await request({type:'create-workspace',name});await attach(m.workspaceId!);await newPane();});
-el('new-pane').onclick=el('first-pane').onclick=action(newPane);
-el('rename-pane').onclick=action(async()=>{const p=panes.get(active);if(!p)return;const name=await ask('Rename terminal','Give this terminal a name.',p.info.title||'');if(name!==null)await request({type:'rename-pane',paneId:p.info.paneId,name});});
-el('expand-pane').onclick=()=>{if(!active)return;maximized=maximized===active?0:active;renderPanes();fitPane(active,true);};
+async function destroyWorkspace(workspaceId: string) {
+  const workspace=workspaces.find(item=>item.workspaceId===workspaceId);
+  const name=workspace?.name || `Workspace ${workspaceId.slice(1)}`;
+  const confirmed=await ask('Destroy workspace',`This will end every process running in ${name}. This cannot be undone.`);
+  if(confirmed===null)return;
+  const current=workspaceId===attached;
+  if(current) {
+    destroyingWorkspaces=true;
+    const url=new URL(location.href); url.searchParams.delete('workspace'); history.replaceState(null,'',url);
+  }
+  try {
+    await request({type:'close-workspace',workspaceId});
+    if(current) {
+    await request({type:'list-workspaces'});
+    }
+  } finally { if(current) destroyingWorkspaces=false; }
+  renderWorkspaceManagement();
+}
+el('first-pane').onclick=action(newPane);
+el('tab-menu-rename').onclick=action(async()=>{const p=panes.get(contextPaneId);hideTabMenu();if(!p)return;const name=await ask('Rename terminal','Give this terminal a name.',p.info.title||'');if(name!==null)await request({type:'rename-pane',paneId:p.info.paneId,name});});
+el('tab-menu-close').onclick=action(()=>{const id=contextPaneId;hideTabMenu();if(id)closeTarget('pane',id);});
+document.addEventListener('pointerdown',event=>{if(!el('tab-context-menu').hidden&&!el('tab-context-menu').contains(event.target as Node))hideTabMenu();});
+document.addEventListener('keydown',event=>{if(event.key==='Escape')hideTabMenu();});
 el('layout').onchange=action(async()=>{layout=el<HTMLSelectElement>('layout').value;maximized=0;renderPanes();await request({type:'save-layout',workspaceId:attached,layout:JSON.stringify({mode:layout})});});
 el('reconnect').onclick=()=>{wsAttached=false;retry=0;connect();};
 el('sign-in').onclick=()=>location.reload();
 mobile.addEventListener('change',renderPanes);
 window.addEventListener('resize',()=>{for(const id of ownSize) fitPane(id,false);});
 window.addEventListener('focus',()=>{if(active&&online()&&wsAttached)fitPane(active,true);});
+window.addEventListener('keydown', event => {
+  if ((event.metaKey || event.ctrlKey) && event.code === 'KeyW') {
+    event.preventDefault(); event.stopImmediatePropagation(); action(newPane)();
+  }
+}, {capture:true});
+if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js');
 
 function appearanceFields(value: Appearance) {
-  el<HTMLInputElement>('appearance-font').value=value.font;
+  const field=el<HTMLSelectElement>('appearance-font');
+  if(![...field.options].some(option=>option.value===value.font)) field.add(new Option(value.font,value.font));
+  field.value=value.font;
   el<HTMLInputElement>('appearance-size').value=String(value.size);
   el<HTMLSelectElement>('appearance-theme').value=value.theme;
   previewAppearance();
 }
 function previewAppearance() {
-  const field=el<HTMLInputElement>('appearance-font');
-  field.setCustomValidity(validFont(field.value)?'':'Enter a font family name, not CSS or a URL.');
+  const field=el<HTMLSelectElement>('appearance-font');
   const candidate=parseAppearance({font:field.value,size:el<HTMLInputElement>('appearance-size').valueAsNumber,theme:el<HTMLSelectElement>('appearance-theme').value});
   const preview=el('appearance-preview');preview.style.fontFamily=fontFamily(candidate.font);preview.style.fontSize=`${candidate.size}px`;
   preview.style.backgroundColor=themes[candidate.theme].background!;preview.style.color=themes[candidate.theme].foreground!;
@@ -255,17 +305,34 @@ async function applyAppearance(value: Appearance, claim = false) {
   for(const p of panes.values()) {p.term.options.fontFamily=fontFamily(value.font);p.term.options.fontSize=value.size;p.term.options.theme=themes[value.theme];p.term.refresh(0,p.term.rows-1);}
   requestAnimationFrame(()=>{for(const id of ownSize)fitPane(id,false);if(claim&&active)fitPane(active,true);});
 }
-el('appearance-open').onclick=()=>{appearanceFields(appearance);el<HTMLDialogElement>('appearance-dialog').showModal();};
+async function loadInstalledFonts() {
+  const field=el<HTMLSelectElement>('appearance-font');
+  if(!window.queryLocalFonts) return;
+  try {
+    const fonts=await window.queryLocalFonts();
+    const canvas=document.createElement('canvas'), context=canvas.getContext('2d');
+    if(!context) return;
+    const families=[...new Set(fonts.map(font=>font.family).filter(validFont))].sort((a,b)=>a.localeCompare(b));
+    for(const family of families) {
+      context.font=`16px "${family.replaceAll('"','')}"`;
+      const narrow=context.measureText('iiiiiiii').width, wide=context.measureText('WWWWWWWW').width;
+      if(Math.abs(narrow-wide)>0.01) continue;
+      if(![...field.options].some(option=>option.value===family)) field.add(new Option(family,family));
+    }
+  } catch { /* Local font access is optional and permission-gated. */ }
+}
+el('appearance-open').onclick=async()=>{await loadInstalledFonts();renderWorkspaceManagement();appearanceFields(appearance);el<HTMLDialogElement>('appearance-dialog').showModal();};
 el('appearance-cancel').onclick=()=>el<HTMLDialogElement>('appearance-dialog').close();
 el('appearance-reset').onclick=()=>appearanceFields(defaults);
 for(const id of ['appearance-font','appearance-size','appearance-theme'])el(id).addEventListener('input',previewAppearance);
 el<HTMLFormElement>('appearance-form').onsubmit=event=>{
   event.preventDefault();
   action(async()=>{
-    const value=parseAppearance({font:el<HTMLInputElement>('appearance-font').value,size:el<HTMLInputElement>('appearance-size').valueAsNumber,theme:el<HTMLSelectElement>('appearance-theme').value});
+    const value=parseAppearance({font:el<HTMLSelectElement>('appearance-font').value,size:el<HTMLInputElement>('appearance-size').valueAsNumber,theme:el<HTMLSelectElement>('appearance-theme').value});
     const save=el<HTMLButtonElement>('appearance-save');save.disabled=true;
     try {
       await applyAppearance(value,true);
+      if (attached) await request({type:'set-workspace-theme', workspaceId:attached, theme:value.theme});
       try {localStorage.setItem(appearanceKey,JSON.stringify(value));}catch{notice('Appearance changed for this visit; browser storage is unavailable.');}
       el<HTMLDialogElement>('appearance-dialog').close();
     } finally {save.disabled=false;}

@@ -105,6 +105,21 @@ func NewPane(
 	cwd string,
 	publish ...func(data []byte, commit func()),
 ) (*Pane, error) {
+	return newPane(localID, argv, cols, rows, buf, onData, onExit, onPrompt, cwd, DefaultTheme, publish...)
+}
+
+func newPane(
+	localID int,
+	argv []string,
+	cols, rows int,
+	buf PaneBuffer,
+	onData func(localID int, data []byte),
+	onExit func(localID int, exitCode int, runtimeMilliseconds int64),
+	onPrompt func(localID int, msg *Message),
+	cwd string,
+	theme string,
+	publish ...func(data []byte, commit func()),
+) (*Pane, error) {
 	if cols < 2 || cols > 500 || rows < 1 || rows > 200 {
 		return nil, fmt.Errorf("invalid terminal dimensions")
 	}
@@ -116,11 +131,11 @@ func NewPane(
 		// VTBuffer serializes the live cell grid, which is always correct
 		// regardless of dimension changes. See the decision record in
 		// docs/plans/2026-06-01-session-persistence-design.md.
-		buf = NewVTBuffer(cols, rows)
+		buf = NewVTBufferWithTheme(cols, rows, theme)
 	}
 	argv = resolveArgv(argv)
 	c := exec.Command(argv[0], argv[1:]...)
-	c.Env = append(os.Environ(), "TERM=xterm-256color")
+	c.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
 
 	if cwd != "" {
 		// Restore path: reopen the pane in the directory it was last seen
