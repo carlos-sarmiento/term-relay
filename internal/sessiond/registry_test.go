@@ -252,6 +252,6 @@ func TestRegistryRenamePaneFailureCases(t *testing.T) {
 
 // TestRegistry_BrowserPane_PutAndGet, TestRegistry_BrowserPane_Replay, and
 // TestRegistry_BrowserPane_RemovePane lived here. They were removed when
-// muxterm dropped browser pane support: NewBrowserPane and Pane.SurfaceKind no
+// term-relay dropped browser pane support: NewBrowserPane and Pane.SurfaceKind no
 // longer exist. Registry put/get/replay/remove are still exercised above by the
 // PTY-backed pane tests.

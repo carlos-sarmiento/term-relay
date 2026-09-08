@@ -118,13 +118,6 @@ type Handlers struct {
 	// Tiles are advisory and droppable: a slow consumer loses frames rather
 	// than the connection.
 	OnWorkspacePreview func(msg *Message)
-	// OnSessionState fires when the daemon pushes the home view's session set
-	// to a connection that opted in via SessionStateSubscribe. msg.Sessions is
-	// the CURRENT FULL SET across every workspace, not a delta, so consumers
-	// replace rather than merge. Like preview tiles these frames are advisory
-	// and droppable: a slow consumer loses frames rather than the connection,
-	// and because each frame is complete, the next one repairs the view.
-	OnSessionState func(msg *Message)
 }
 
 // SetHandlers installs the unsolicited-event callbacks. It is hmu-guarded and
@@ -396,16 +389,6 @@ type Composition struct {
 	Layout      string
 }
 
-// Attach binds this connection to the workspace identified by workspaceID and
-// returns its single composition reply. breakpoint is the active CSS breakpoint
-// token (e.g. "desktop"); pass "" when unknown. clientKind identifies this
-// connection as "interactive" (real browser/human) or "agent" (MCP/automation);
-// it is threaded onto the wire as Message.ClientKind so the daemon can exclude
-// agent input from pane focus-authority. Always replays the full retained
-// buffer — no delta tracking. Empty Panes is valid (an empty workspace), not
-// silence. After this reply, per-pane replay bytes arrive as pane-data frames
-// (routed to Handlers), followed by live output. An unknown or stale workspace
-// id surfaces as a *DaemonError with Code == CodeUnknownWorkspace.
 func (c *Client) Attach(workspaceID, breakpoint, clientKind string) (Composition, error) {
 	reply, err := c.request(&Message{
 		Type:        TypeAttach,
@@ -457,105 +440,12 @@ func (c *Client) ScrollbackPage(paneID int, cursor *uint64, limit int) (lines []
 	return reply.Lines, reply.StartLine, reply.NextCursor, nil
 }
 
-// ReadFile reads one bounded window of a file on the daemon's machine and
-// returns it as text.
-//
-// This is the operation that makes a file on a remote machine readable at all.
-// It is a protocol request rather than anything transport-specific precisely so
-// that it costs no transport anything: whatever carries the framed stream
-// carries this (see the TypeReadFile comment in protocol.go).
-//
-// offset nil means "read this file" and is refused for a file past the
-// daemon's whole-file size bound. A non-nil offset -- including zero -- means
-// "read this window", works at any file size, and counts back from the end of
-// the file when negative. limit is the maximum number of bytes to return; 0
-// lets the daemon apply its default and any value above its ceiling is clamped
-// daemon-side.
-//
-// Failures arrive as *DaemonError carrying one of the fs-* codes, so a caller
-// can tell a missing file from a directory from a permission denial without
-// reading English.
-func (c *Client) ReadFile(path string, offset *int64, limit int) (*Message, error) {
-	return c.request(&Message{Type: TypeReadFile, Path: path, Offset: offset, Limit: limit})
-}
-
-// ReadFileWithin is ReadFile with a wall-clock bound on the reply.
-//
-// The bound matters here in a way it does not for a local call: this request
-// may be travelling over an ssh pipe to a machine that can stop answering
-// without the socket ever closing. sessiond's read loop fails pending requests
-// when the connection ERRORS, which does not cover a connection that simply
-// goes quiet.
-func (c *Client) ReadFileWithin(path string, offset *int64, limit int, timeout time.Duration) (*Message, error) {
-	return c.requestWithin(&Message{Type: TypeReadFile, Path: path, Offset: offset, Limit: limit}, timeout)
-}
-
-// ListDir lists a directory on the daemon's machine, name-sorted and bounded.
-// limit is the maximum number of entries; 0 takes the daemon's default and any
-// value above its ceiling is clamped daemon-side. The reply's Truncated field
-// reports that more entries existed than were returned.
-func (c *Client) ListDir(path string, limit int) (*Message, error) {
-	return c.request(&Message{Type: TypeListDir, Path: path, Limit: limit})
-}
-
-// PreviewSubscribe turns sidebar preview tiles on or off for THIS connection.
-// Opting in is per-connection and off by default, so a daemon never pushes
-// cosmetic frames at a CLI or agent client that did not ask for them.
-//
-// While subscribed, the daemon pushes TypeWorkspacePreview events (delivered to
-// Handlers.OnWorkspacePreview) for every workspace whose most-active pane
-// changed, at most twice a second per workspace. Subscribing also re-arms every
-// workspace, so a client that has just connected receives a full set of tiles
-// on the next tick rather than waiting for output.
-//
-// A daemon too old to know the message type never replies; that surfaces here
-// as a timeout error, which callers should treat as "previews unavailable"
-// rather than as a failure.
 func (c *Client) PreviewSubscribe(enabled bool) error {
 	_, err := c.requestWithin(
 		&Message{Type: TypePreviewSubscribe, OK: enabled},
 		previewSubscribeReplyTimeout,
 	)
 	return err
-}
-
-// SessionStateSubscribe turns home-view session state on or off for THIS
-// connection. Like PreviewSubscribe it is per-connection and off by default, so
-// a CLI or agent client is never sent rows it did not ask for.
-//
-// While subscribed, the daemon pushes TypeSessionState events (delivered to
-// Handlers.OnSessionState) about once a second whenever the set changes,
-// carrying every known session across every workspace. Subscribing also re-arms
-// the change gate, so a client that has just connected receives the current set
-// on the next tick rather than waiting for some session to change.
-//
-// A daemon too old to know the message type never replies; that surfaces here
-// as a timeout error, which callers should treat as "session state
-// unavailable" rather than as a failure.
-func (c *Client) SessionStateSubscribe(enabled bool) error {
-	_, err := c.SessionStateSubscribeAck(enabled)
-	return err
-}
-
-// SessionStateSubscribeAck is SessionStateSubscribe with the daemon's
-// acknowledgement exposed rather than discarded.
-//
-// supported reports the OK flag on the TypeSessionStateSubscribeResult reply,
-// which is the ONE signal that says "this daemon understands session-state and
-// applied it". A daemon predating the feature never replies at all, so that
-// case surfaces as a timeout error instead -- the two failures are different,
-// and a caller that wants to explain which one happened has to be able to tell
-// them apart. Callers that only need to opt in (the browser relay in
-// internal/server) keep using SessionStateSubscribe.
-func (c *Client) SessionStateSubscribeAck(enabled bool) (supported bool, err error) {
-	reply, err := c.requestWithin(
-		&Message{Type: TypeSessionStateSubscribe, OK: enabled},
-		previewSubscribeReplyTimeout,
-	)
-	if err != nil {
-		return false, err
-	}
-	return reply.OK, nil
 }
 
 // GetLayout requests an ASCII layout diagram of the currently-attached
@@ -584,21 +474,6 @@ func (c *Client) SaveLayout(workspaceID, breakpoint, layout string) error {
 	return err
 }
 
-// CreatePane forks a PTY in the connection's currently-attached workspace and
-// returns the daemon-assigned workspace-local pane id from the pane-created
-// reply. It is connection-scoped: the request carries no workspaceId, targeting
-// whichever workspace this connection is attached to. cmd is the argv to exec;
-// an empty cmd means the daemon's default $SHELL. placement and referencePaneID
-// control how the browser-side dockview layer positions the new pane; pass ""
-// and 0 for the default behaviour (append to active pane). The browser spawns
-// its xterm.js instance on the resulting pane-added broadcast, NOT on this ack.
-//
-// clientRef is the caller's optimistic-create correlation id, echoed back
-// verbatim on the pane-added broadcast. Pass "" when there is nothing to
-// correlate (the CLI and MCP callers). It has to be threaded through here
-// rather than matched on the pane-created ack, because the ack is point to
-// point and the broadcast is what every client -- including the one that
-// asked -- actually builds its pane from.
 func (c *Client) CreatePane(cmd []string, placement string, referencePaneID int, clientRef string) (int, error) {
 	reply, err := c.request(&Message{
 		Type:            TypeCreatePane,
@@ -640,13 +515,6 @@ func (c *Client) Resize(paneID, cols, rows int) error {
 	return WriteControl(c.conn, &Message{Type: TypeResize, PaneID: paneID, Cols: cols, Rows: rows})
 }
 
-// PaneFocus tells the daemon that this connection's pane identified by the
-// workspace-local paneID has become the visible+OS-focused view, carrying the
-// client's current measured size so the daemon can claim focus authority and
-// resize the PTY in the same round-trip. It is a connection-scoped control
-// message carrying no workspaceId and is fire-and-forget: the daemon sends no
-// reply. Only meaningful for interactive (non-agent) connections — the daemon
-// silently ignores it from an agent-kind conn.
 func (c *Client) PaneFocus(paneID uint32, cols, rows int) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -723,9 +591,6 @@ func (c *Client) dispatchEvent(msg *Message) {
 		if h.OnWorkspacePreview != nil {
 			h.OnWorkspacePreview(msg)
 		}
-	case TypeSessionState:
-		if h.OnSessionState != nil {
-			h.OnSessionState(msg)
-		}
+
 	}
 }

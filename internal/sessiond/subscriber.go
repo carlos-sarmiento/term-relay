@@ -58,7 +58,15 @@ func (s *subscriber) writeLoop() {
 			var err error
 			switch f.kind {
 			case FramePaneData:
-				err = WritePaneData(s.w, f.paneID, f.data)
+				// Replay may contain many retained lines. Bound each wire frame
+				// without changing the replay's byte order or total length.
+				for offset := 0; offset < len(f.data); offset += 32 * 1024 {
+					end := min(offset+32*1024, len(f.data))
+					err = WritePaneData(s.w, f.paneID, f.data[offset:end])
+					if err != nil {
+						break
+					}
+				}
 			default: // FrameControl
 				err = WriteControl(s.w, f.msg)
 			}

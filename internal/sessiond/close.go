@@ -499,7 +499,7 @@ func (a closeAssessment) binding() closeTicketBinding {
 
 func (a closeAssessment) digest() [sha256.Size]byte {
 	h := sha256.New()
-	writeCloseHashString(h, "muxterm-close-assessment-v1")
+	writeCloseHashString(h, "term-relay-close-assessment-v1")
 	writeCloseHashString(h, string(a.target.Kind))
 	writeCloseHashString(h, a.target.WorkspaceID)
 	writeCloseHashUint64(h, uint64(a.target.PaneID))

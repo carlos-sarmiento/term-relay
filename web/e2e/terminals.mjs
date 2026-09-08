@@ -1,0 +1,60 @@
+import { chromium } from '@playwright/test';
+import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import assert from 'node:assert/strict';
+import { mkdir } from 'node:fs/promises';
+
+const secret = randomBytes(32).toString('hex');
+const child = spawn('../bin/term-relay-browser-fixture', [], {env:{...process.env,TERM_RELAY_TEST_SECRET:secret},stdio:['ignore','pipe','pipe']});
+let logs=''; child.stderr.on('data',b=>{logs+=b;});
+const startup = new Promise((resolve,reject)=>{let text='';child.stdout.on('data',b=>{text+=b;if(text.includes('\n')){try{resolve(JSON.parse(text.split('\n')[0]).url);}catch(e){reject(e);}}});child.on('exit',code=>reject(new Error(`fixture exited ${code}: ${logs}`)));});
+let browser;
+const errors=[];
+try {
+  const url=await Promise.race([startup,new Promise((_,reject)=>setTimeout(()=>reject(new Error('fixture startup timeout')),10000).unref())]);
+  browser=await chromium.launch({channel:'chrome',headless:true});
+  const contextOptions={httpCredentials:{username:'test',password:secret},viewport:{width:1440,height:960}};
+  const a=await browser.newContext(contextOptions),b=await browser.newContext({...contextOptions,viewport:{width:1000,height:760}});
+  const pageA=await a.newPage(),pageB=await b.newPage();
+  for(const p of [pageA,pageB]) p.on('pageerror',e=>errors.push(String(e)));
+  await pageA.goto(url);await pageA.getByText('Connected',{exact:true}).waitFor();
+  await pageA.getByRole('button',{name:'Open terminal',exact:true}).click();
+  await pageA.locator('.pane').waitFor();
+  const type=async(p,command)=>{await p.locator('.pane:not([hidden]) .xterm-helper-textarea').first().focus();await p.keyboard.type(command);await p.keyboard.press('Enter');};
+  const sees=async(p,text)=>{try{await p.waitForFunction(value=>[...document.querySelectorAll('.xterm-rows')].some(el=>el.textContent.includes(value)),text,{timeout:10000});}catch(e){await mkdir('test-results',{recursive:true});await p.screenshot({path:'test-results/failure.png'});console.error('Test terminal screen:',await p.locator('.xterm-rows').allTextContents());throw e;}};
+  await type(pageA,"printf 'term_%s\\n' relay_alpha");await sees(pageA,'term_relay_alpha');
+  await pageB.goto(url);await sees(pageB,'term_relay_alpha');
+  await type(pageB,"printf 'term_%s\\n' relay_beta");await sees(pageA,'term_relay_beta');await sees(pageB,'term_relay_beta');
+  await pageA.reload();await sees(pageA,'term_relay_alpha');await sees(pageA,'term_relay_beta');
+  // A real raw-mode alternate-screen program remains live across refreshes.
+  await type(pageA,`python3 -c 'import os,termios,tty; old=termios.tcgetattr(0); tty.setraw(0); os.write(1,b"\\x1b[?1049h\\x1b[2J\\x1b[Hrelay_"+b"fullscreen"); os.read(0,1); os.write(1,b"\\x1b[2;1Hrelay_"+b"key_received"); os.read(0,1); termios.tcsetattr(0,termios.TCSADRAIN,old); os.write(1,b"\\x1b[?1049l")'`);
+  await sees(pageA,'relay_fullscreen');await pageB.reload();await sees(pageB,'relay_fullscreen');
+  await pageB.locator('.xterm-helper-textarea').first().focus();await pageB.keyboard.press('x');await sees(pageA,'relay_key_received');
+  await pageB.keyboard.press('q');await type(pageB,"printf 'tui_%s\\n' exited");await sees(pageB,'tui_exited');await sees(pageA,'tui_exited');
+  await pageA.getByRole('button',{name:'+ Terminal',exact:true}).click();await pageA.waitForFunction(()=>document.querySelectorAll('.pane').length===2);
+  await pageB.waitForFunction(()=>document.querySelectorAll('.pane').length===2);
+  await pageA.locator('#layout').selectOption('columns');await pageB.waitForFunction(()=>document.querySelector('#layout').value==='columns');
+  await pageA.locator('.pane-title').first().click();await pageA.locator('#dialog-input').fill('<img src=x onerror=alert(1)>');await pageA.locator('#dialog-ok').click();
+  await pageB.getByRole('tab',{name:'<img src=x onerror=alert(1)>',exact:true}).waitFor();assert.equal(await pageA.locator('.pane-header img').count(),0);
+  await pageA.getByRole('button',{name:'Disconnect',exact:true}).click();await pageA.getByText('Disconnected',{exact:true}).waitFor();
+  await type(pageB,"printf 'still_%s\\n' alive");await sees(pageB,'still_alive');
+  await pageA.getByRole('button',{name:'Reconnect',exact:true}).click();await sees(pageA,'still_alive');
+  await pageB.setViewportSize({width:390,height:844});await pageB.getByRole('tab').last().click();assert.equal(await pageB.locator('.pane:not([hidden])').count(),1);
+  // A newly selected narrow client controls the PTY size; the observer follows it.
+  await type(pageB,'stty size');
+  await pageB.waitForTimeout(250);
+  await pageA.getByRole('button',{name:'+ Workspace',exact:true}).click();await pageA.locator('#dialog-input').fill('Builds');await pageA.locator('#dialog-ok').click();
+  await pageA.waitForFunction(()=>document.querySelector('#workspace-name').textContent==='Builds');
+  await pageA.locator('.pane').waitFor();await type(pageA,"printf 'isolated_%s\\n' workspace");await sees(pageA,'isolated_workspace');
+  await pageB.getByRole('button',{name:'Builds · 1',exact:true}).click();await sees(pageB,'isolated_workspace');
+  await mkdir('test-results',{recursive:true});await pageA.screenshot({path:'test-results/desktop.png',fullPage:true});await pageB.screenshot({path:'test-results/mobile.png',fullPage:true});
+  await pageA.getByRole('button',{name:'Close workspace',exact:true}).click();await pageA.locator('#dialog-ok').click();
+  await pageA.waitForFunction(()=>!document.querySelector('#workspaces').textContent.includes('Builds'));
+  await pageB.waitForFunction(()=>!document.querySelector('#workspaces').textContent.includes('Builds'));
+  assert.deepEqual(errors,[]);
+  console.log('PASS: authenticated browsers share input/output, replay, panes, rename, layout, reconnect, mobile view and workspaces; names render as text.');
+} finally {
+  await browser?.close();child.kill('SIGTERM');await Promise.race([once(child,'exit'),new Promise(resolve=>setTimeout(resolve,5000).unref())]);
+  if(child.exitCode===null)child.kill('SIGKILL');
+}

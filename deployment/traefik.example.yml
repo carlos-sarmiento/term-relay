@@ -1,0 +1,18 @@
+# Traefik file-provider configuration for a native Term Relay process.
+# Replace the hostname and backend address with the intended deployment values.
+http:
+  routers:
+    term-relay:
+      rule: Host(`term-relay.example.test`)
+      entryPoints:
+        - websecure
+      service: term-relay
+      middlewares:
+        - forward-auth@file
+      tls: {}
+  services:
+    term-relay:
+      loadBalancer:
+        passHostHeader: true
+        servers:
+          - url: http://BACKEND_PRIVATE_ADDRESS:8321

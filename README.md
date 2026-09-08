@@ -1,200 +1,94 @@
-# muxterm
+# Term Relay
 
-A web-first terminal multiplexer. Persistent sessions, split panes, and a browser UI — backed by a custom Go session daemon.
+Shared browser terminals for one host. Start a shell, open it from another
+computer, and keep working in the same process. Workspace and pane changes are
+shared; each browser chooses which workspace and terminal to view.
 
-## Install
+Term Relay is an MIT-licensed fork of muxterm, starting at
+`50cc66fecff745bcc8a5834e9c32f3f8b76e9f8a`. The upstream history and copyright
+notice are preserved. No Git remote is configured until you supply one.
 
-### macOS — Homebrew
-```bash
-brew install kenotron-ms/tap/muxterm
-```
+## What remains
 
-### Linux
+- A separate PTY daemon that survives browser and web-server disconnects.
+- Screen and scrollback replay when another browser attaches.
+- Workspaces, named terminals, tabs, columns and a grid layout.
+- Shared terminal dimensions: the browser you interact with controls the PTY
+  size; other browsers follow that size. Small screens display one pane at a time.
+- Normal login shells, without generated rcfiles or injected prompt hooks.
+- Optional recovery of workspace structure and shell working directories after
+  a daemon restart. Recovery opens **fresh shells**; it cannot resurrect a process
+  after the daemon or host stops. It never automatically resumes an agent.
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/kenotron-ms/muxterm/main/install.sh | bash
-```
+The fork removes Chief of Staff, Mission Control, MCP, agent orchestration,
+session metadata collectors, AI providers, voice, file/PR applets, remote
+provisioning, tunnel proxies, self-update, PAM/OAuth login, Amplifier bundles,
+upstream installers, and upstream automation. It makes no application-initiated
+outbound network calls. Commands you run in terminals retain normal host access.
 
-Or review first:
-```bash
-curl -fsSL https://raw.githubusercontent.com/kenotron-ms/muxterm/main/install.sh -o install.sh
-less install.sh
-bash install.sh
-```
+## Build and check
 
-**No sudo required.** The binary installs to `~/.local/bin` and PATH is configured automatically.
+Requires Linux, Go 1.24.4 or newer, Node 22.12+ (Node 24 recommended), and npm.
+No PAM development headers are needed. `npm ci` disables lifecycle scripts.
 
-**To run as a background service** (persists across reboots):
-```bash
-muxterm install
-# Optionally, to keep running even when logged out:
-sudo loginctl enable-linger $USER
-```
-
-**To upgrade:**
-```bash
-curl -fsSL https://raw.githubusercontent.com/kenotron-ms/muxterm/main/install.sh | bash
-muxterm install  # restarts the service with the new binary
-```
-
-### Windows — Scoop (coming soon)
-
-Pre-built binaries for each platform are attached to every [GitHub Release](https://github.com/kenotron-ms/muxterm/releases).
-
-## What is this?
-
-muxterm is a terminal multiplexer where the UI lives in a browser. Open splits, create workspaces, resize panes — all standard multiplexer behavior, except it's HTML and xterm.js instead of ncurses, and it runs as a web app you install once and connect to from anywhere.
-
-The session daemon is a standalone Go process that owns your PTYs directly. It survives HTTP server restarts. When you reconnect, it replays a clean screen state — not a raw byte stream — so full-screen apps like vim and htop come back correctly at whatever size your window happens to be.
-
-```
-Browser (Lit + xterm.js + dockview)
-    ↕ WebSocket (binary-framed protocol)
-Go server (HTTP + WS relay)
-    ↕ Unix socket
-sessiond (PTY daemon)
-    ↕ PTY
-your shells
-```
-
-## Quick start
-
-```bash
-# Build
+```sh
 make build
-
-# Run locally (opens browser, connects to local sessiond)
-./bin/muxterm
-
-# Run as a service (remote access, with token auth)
-./bin/muxterm serve --addr 0.0.0.0:8080
-
-# Install as a system service (survives reboots)
-./bin/muxterm install
-
-# Push to a remote server
-./bin/muxterm deploy user@myserver.com
+make check
+make e2e  # requires Google Chrome and Python 3 for the test TUI
 ```
 
-## Features
+The binary is `bin/term-relay`. Assets are embedded into the binary. There is no
+runtime dependency on Node, Python, an AI provider, or a browser driver.
 
-- **Workspaces** — named groups of panes, switch between them from a bar at the top
-- **Split panes** — real DOM layout via dockview; drag to resize, arbitrary nesting
-- **Clean reconnects** — server-side VT emulation replays a live cell-grid snapshot, not raw bytes; full-screen apps restore correctly at any window size
-- **PWA** — installable as a standalone desktop or mobile app; service worker for offline support
-- **Palette-derived chrome** — UI colors are derived from the active terminal palette automatically
-- **Session persistence** — the sessiond daemon detaches from the HTTP server; your shells survive server restarts, deploys, and reboots
-- **Single binary** — Go binary with embedded frontend; no external runtime besides a shell
-- **Auth** — HMAC token-based auth with localhost bypass
-- **Service install** — `muxterm install` sets up systemd (Linux) or launchd (macOS)
-- **Push deploy** — `muxterm deploy user@host` copies the binary and installs remotely
-- **Agent integration (MCP)** — connect any MCP-compatible AI agent to drive workspaces, panes, and terminals
+Go tests cover terminal replay, PTYs, workspace operations and proxy security.
+The browser test starts an isolated daemon and a temporary authenticated test
+proxy, opens two browser contexts, and exercises typing, replay, reconnection,
+layouts, renaming, workspace changes and a narrow viewport. It does not use a real
+identity provider.
 
-## Agent integration (MCP)
+## Run behind Traefik and forward auth
 
-`muxterm mcp` exposes a [Model Context Protocol](https://modelcontextprotocol.io) server that lets any MCP-compatible AI agent drive workspaces, panes, and terminals. The server speaks JSON-RPC 2.0 over stdio and requires a running `muxterm` or `muxterm serve` instance to connect to.
+See [deployment/README.md](deployment/README.md). Authentication uses a Traefik
+`forward-auth@file` forward-auth middleware. Traefik performs
+login through a forward-auth service. Term Relay only
+accepts requests from explicitly configured proxy IPs, with an explicitly
+allowed `X-Forwarded-User` identity and the configured Host.
 
-**17 tools** across 5 categories: workspace management, pane layout (with ASCII diagram for spatial awareness), terminal control (OSC 133 shell completion), port tunnels, and server configuration.
+Configure [deployment/term-relay.example.toml](deployment/term-relay.example.toml),
+then run two independent processes as an unprivileged user:
 
-### Amplifier
-
-Add to `.amplifier/mcp.json` (project) or `~/.amplifier/mcp.json` (global):
-
-```json
-{
-  "mcpServers": {
-    "muxterm": {
-      "command": "muxterm",
-      "args": ["mcp"]
-    }
-  }
-}
+```sh
+./bin/term-relay sessiond
+./bin/term-relay serve --config /path/to/term-relay.toml
 ```
 
-### Claude Code
+Both use `$XDG_RUNTIME_DIR/term-relay/sessiond.sock`, falling back to a private
+`/tmp/term-relay-<uid>/` directory. To enable recovery, pass
+`--state /path/to/private/recovery.json` to `sessiond`.
 
-```bash
-claude mcp add muxterm -- muxterm mcp
-```
+Do not run as root. The shell runs as the daemon's user and can access that
+user's files and credentials. All allowed web identities share that same OS
+account and all terminals; this is not a multi-tenant service.
 
-Or add to `.mcp.json` in your project root:
+The web service fails closed if authentication settings are missing. There is
+no `--no-auth`, localhost exemption or direct-login route. The backend must only
+be reachable through the configured Traefik path; use a firewall and an exact
+proxy address. An optional proxy-injected secret provides another check.
 
-```json
-{
-  "mcpServers": {
-    "muxterm": {
-      "command": "muxterm",
-      "args": ["mcp"]
-    }
-  }
-}
-```
+WebSockets require the exact configured Origin and are renewed every 15 minutes
+by default, causing a new Traefik forward-auth check without restarting shells.
+Revocation depends on the forward-auth service's session policy; removing an IdP
+session is not guaranteed to immediately close an already accepted WebSocket.
+The **Disconnect** button detaches this browser; it does not log out of the identity provider.
 
-### OpenCode
+Browser terminal output cannot read or write the clipboard. Normal browser
+selection/copy/paste remains available. Terminal names render as text.
 
-Add to `opencode.json` in your project root:
+## Scope and maintenance
 
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": {
-    "muxterm": {
-      "type": "local",
-      "command": ["muxterm", "mcp"]
-    }
-  }
-}
-```
+The frontend is intentionally small and has been rebuilt around the retained
+daemon protocol. Upstream drag-and-drop docking, themes, PWA/offline caching,
+mobile native apps and service installers are outside this fork's scope.
 
-## Architecture
-
-| Component | Role |
-|-----------|------|
-| `cmd/muxterm/` | CLI — serve, install, uninstall, deploy, sessiond, doctor |
-| `internal/sessiond/` | PTY daemon — workspace/pane registry, VT emulation, reconnect replay |
-| `internal/server/` | HTTP + WebSocket relay, auth, tunnel proxy, static asset serving |
-| `internal/service/` | Cross-platform service install (systemd/launchd) |
-| `internal/deploy/` | Push-to-remote via SSH |
-| `web/src/` | Lit web components, xterm.js terminal rendering, dockview split layout |
-
-### Session daemon
-
-`sessiond` is a separate Unix socket daemon that manages PTYs independently of the HTTP server. Each pane is a real PTY running `$SHELL`. The daemon auto-starts when the first browser client connects, and keeps running when the server restarts.
-
-For reconnect, `sessiond` runs a headless VT emulator (`charmbracelet/x/vt`) per pane with 2000-line scrollback. On attach, it serializes the live cell grid and sends it as a clean replay — so reconnecting to a vim session doesn't produce garbage at the wrong terminal size.
-
-### Protocol
-
-One WebSocket per browser tab, backed by one Unix socket connection to `sessiond`. Frames are binary-prefixed: `[4-byte length][1-byte kind][payload]`. Pane I/O is raw bytes with a 4-byte pane ID prefix. Control messages are JSON. The protocol is frozen — sessiond and the HTTP relay can be updated independently as long as the frame format is stable.
-
-## Requirements
-
-- **Go** 1.22+
-- **Node.js** 18+
-
-## Development
-
-```bash
-# Build everything (frontend + Go binary)
-make build
-
-# Run Go tests
-make test
-
-# Build frontend only
-cd web && npm install && npm run build
-
-# Run frontend tests
-cd web && npm test
-
-# Fast frontend checks (lint + types, no build)
-cd web && npm run check:fast
-```
-
-## Design
-
-See [docs/design.md](docs/design.md) for architecture details and decision rationale.
-
-## License
-
-MIT
+Treat upstream changes as individually reviewed patches. A future Git remote
+can be added with `git remote add origin <your-url>`; nothing has been pushed.

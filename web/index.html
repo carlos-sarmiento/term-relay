@@ -1,52 +1,37 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <!-- viewport-fit=cover: the app paints to the edges, and the surfaces that
-         sit against one pay for it with env(safe-area-inset-*) (D9).
-         interactive-widget=resizes-content: when the on-screen keyboard opens,
-         shrink the LAYOUT viewport instead of leaving it full height and
-         scrolling the visual one. Without it the home composer -- sticky at
-         bottom: 0 -- stays pinned to a viewport bottom that is now behind the
-         keyboard, i.e. the one control you are typing into is the one the
-         keyboard hides. The alternative is a visualViewport resize listener
-         and a manual translate; this is one attribute. -->
-    <meta
-      name="viewport"
-      content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
-    />
-    <title>muxterm</title>
-    <meta name="description" content="A terminal multiplexer in your browser." />
-
-    <!-- PWA: theme + installability. The web app manifest itself is generated
-         and injected by vite-plugin-pwa at build time. -->
-    <meta name="theme-color" content="#1a1b26" />
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
-
-    <!-- iOS standalone / home-screen support -->
-    <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
-    <meta name="apple-mobile-web-app-title" content="muxterm" />
-    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
-    <style>
-      *, *::before, *::after {
-        margin: 0;
-        padding: 0;
-        box-sizing: border-box;
-      }
-      html, body {
-        height: 100%;
-        background: #1a1b26;
-        color: #a9b1d6;
-        font-family: system-ui, -apple-system, sans-serif;
-        overflow: hidden;
-      }
-    </style>
-  </head>
-  <body>
-    <mux-app></mux-app>
-    <script type="module" src="/src/app.ts"></script>
-  </body>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>Term Relay</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+</head>
+<body>
+  <header>
+    <a class="brand" href="/" aria-label="Term Relay home"><span aria-hidden="true">›_</span> Term Relay</a>
+    <span id="connection" role="status">Connecting…</span>
+    <button id="reconnect" hidden>Reconnect</button>
+    <button id="sign-in" hidden>Sign in again</button>
+    <button id="disconnect" title="Disconnect this browser; terminals keep running">Disconnect</button>
+  </header>
+  <nav aria-label="Workspaces">
+    <div id="workspaces"></div>
+    <button id="new-workspace" title="Create workspace">+ Workspace</button>
+  </nav>
+  <div class="toolbar">
+    <strong id="workspace-name">Terminals</strong>
+    <button id="new-pane">+ Terminal</button>
+    <button id="rename-workspace">Rename</button>
+    <button id="close-workspace">Close workspace</button>
+    <label class="layout-label">Layout <select id="layout"><option value="tabs">Tabs</option><option value="columns">Side by side</option><option value="grid">Grid</option></select></label>
+  </div>
+  <div id="pane-tabs" role="tablist" aria-label="Terminals"></div>
+  <main id="panes" aria-label="Terminal panes"></main>
+  <div id="empty" hidden><span class="empty-icon" aria-hidden="true">›_</span><h1>A terminal, wherever you are.</h1><p>Open a shell here, then pick it up from any browser.</p><button id="first-pane">Open terminal</button></div>
+  <footer><span id="hint">Sessions stay on the host.</span><span>Term Relay</span></footer>
+  <div id="message" role="alert" hidden></div>
+  <dialog id="dialog"><form method="dialog"><h2 id="dialog-title"></h2><p id="dialog-description"></p><input id="dialog-input" maxlength="200" aria-label="Name"><div class="dialog-actions"><button value="cancel">Cancel</button><button id="dialog-ok" value="ok">Save</button></div></form></dialog>
+  <script type="module" src="/src/app.ts"></script>
+</body>
 </html>

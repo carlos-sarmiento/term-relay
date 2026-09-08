@@ -167,5 +167,5 @@ func TestPaneTitleFieldIsSettable(t *testing.T) {
 }
 
 // TestNewBrowserPane_SurfaceKind, TestNewBrowserPane_NilBuf, and
-// TestNewBrowserPane_Info lived here. They were removed when muxterm dropped
+// TestNewBrowserPane_Info lived here. They were removed when term-relay dropped
 // browser pane support: NewBrowserPane and Pane.SurfaceKind no longer exist.

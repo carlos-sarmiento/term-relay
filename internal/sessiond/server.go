@@ -8,21 +8,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// Connection kinds carried by Message.ClientKind on attach and recorded in
-// conn.kind. Only ClientKindInteractive is eligible for pane focus/PTY-size
-// authority; the two programmatic kinds are excluded by the existing
-// interactive-only gates on TypeResize, TypePaneFocus, and pane-data input,
-// so a script or an agent can never steal sizing authority from the human
-// looking at the pane.
 const (
 	ClientKindInteractive = "interactive" // browser / human
-	ClientKindAgent       = "agent"       // MCP / automation, long-lived
-	ClientKindCLI         = "cli"         // muxterm <subcommand>, one-shot; also skips attach replay
+	ClientKindCLI         = "cli"         // term-relay <subcommand>, one-shot; also skips attach replay
 )
 
 // Server owns the daemon's Unix control socket, the workspace Registry, and the
@@ -30,8 +23,12 @@ const (
 // dispatches frozen-protocol requests, and fans out replay-before-live data on
 // attach.
 type Server struct {
-	reg    *Registry
-	socket string
+	started  atomic.Bool
+	opMu     sync.Mutex // serializes structural operations from different clients
+	saveMu   sync.Mutex
+	recovery *recoveryState
+	reg      *Registry
+	socket   string
 
 	mu    sync.Mutex
 	subs  map[string]map[*conn]bool // workspaceId -> set of attached connections
@@ -41,18 +38,6 @@ type Server struct {
 	// state, keyed by workspace id. Guarded by mu, pruned each tick to the
 	// live workspace set. See the preview section at the end of this file.
 	preview map[string]*previewState
-
-	// sessions is the home view's session-state change gate. Guarded by mu
-	// (its only mutators, rearm and changed, are both called under it). See
-	// the session-state section at the end of this file.
-	sessions *sessionStore
-
-	// completions is the durable log of lanes that have finished. It carries
-	// its own lock (completion.go) rather than living under mu: it is written
-	// from an exiting pane's readLoop goroutine and read from the
-	// session-state ticker, and a file write must never be able to stall an
-	// attach or a broadcast.
-	completions *completionStore
 }
 
 // NewServer returns a Server bound to socketPath with a fresh Registry. It
@@ -62,32 +47,13 @@ func NewServer(socketPath string) (*Server, error) {
 		return nil, errors.New("sessiond: empty socket path")
 	}
 	s := &Server{
-		reg:         NewRegistry(),
-		socket:      socketPath,
-		subs:        make(map[string]map[*conn]bool),
-		conns:       make(map[*conn]bool),
-		preview:     make(map[string]*previewState),
-		sessions:    newSessionStore(),
-		completions: newCompletionStore(CompletionsPath()),
+		reg:     NewRegistry(),
+		socket:  socketPath,
+		subs:    make(map[string]map[*conn]bool),
+		conns:   make(map[*conn]bool),
+		preview: make(map[string]*previewState),
 	}
 	return s, nil
-}
-
-// CompletionsPath returns the durable completion log's location.
-//
-// Resolution order mirrors SessionStateDir's, for the same reasons:
-//
-//   - $MUXTERM_COMPLETIONS_PATH   (explicit override, tests and odd deploys)
-//   - $XDG_DATA_HOME/muxterm/completions.json
-//   - $HOME/.local/share/muxterm/completions.json
-//
-// The XDG-derived default is what keeps a dev daemon's completions out of the
-// real log without either side being told which world it is in.
-func CompletionsPath() string {
-	if override := os.Getenv("MUXTERM_COMPLETIONS_PATH"); override != "" {
-		return override
-	}
-	return DefaultCompletionsPath()
 }
 
 // Registry exposes the server's Registry for tests and later phases.
@@ -105,10 +71,11 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
+	release, err := lockSocket(s.socket)
+	if err != nil {
 		return err
 	}
-	_ = os.Remove(s.socket)
+	defer release()
 
 	ln, err := net.Listen("unix", s.socket)
 	if err != nil {
@@ -144,8 +111,20 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // D2b). The listener parameter exists so that step is a change to auth policy
 // rather than another change to this function.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	if err := s.restoreShells(); err != nil {
+		_ = ln.Close()
+		return err
+	}
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for c := range s.conns {
+			c.sub.Close()
+		}
+	}()
 	// Cold-start: ensure the first attach always lands somewhere.
 	s.reg.EnsureDefault()
+	s.started.Store(true)
 
 	go func() {
 		<-ctx.Done()
@@ -155,18 +134,6 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	// Sidebar preview tiles. Costs nothing until a connection opts in, and
 	// stops on the same ctx cancellation that closes the listener.
 	go s.previewLoop(ctx)
-
-	// Home-view session state. Same shape, same guarantees: zero cost until a
-	// connection opts in, stopped by the same ctx cancellation.
-	go s.sessionStateLoop(ctx)
-
-	// Claude Code sessions in the home view. OPT-IN: this is the only place the
-	// daemon executes another vendor's binary, so it happens because an
-	// operator asked for it, never because `claude` was on PATH. Not started at
-	// all when the switch is off, so the disabled cost is one getenv.
-	if claudeAdapterEnabled() {
-		go s.claudeAdapterLoop(ctx)
-	}
 
 	for {
 		nc, err := ln.Accept()
@@ -245,7 +212,7 @@ func (s *Server) attachConn(c *conn, wsID string, cid uint64, breakpoint string)
 			continue
 		}
 		info := p.Info()
-		// A "cli" conn is a one-shot query client (muxterm read-screen and
+		// A "cli" conn is a one-shot query client (term-relay read-screen and
 		// friends). It must never trigger a full replay flood just to answer a
 		// single request, so skip both the Replay() render and the pane-data
 		// enqueue for it. TotalSeq stays 0, which is the honest "no replay
@@ -320,40 +287,16 @@ func (s *Server) broadcastPaneData(wsID string, paneID int, data []byte) {
 	}
 }
 
-// handlePaneExit removes an exited pane and emits the frozen close events. It is
-// a no-op when the pane was already removed (e.g. via close-workspace) so no
-// duplicate events are produced.
-//
-// THIS IS THE ONLY PATH THAT DESTROYS STRUCTURE WITHOUT ANYONE ASKING, and for
-// a one-pane workspace -- which is exactly what spawn-lane creates -- it takes
-// the workspace with the pane. The exit code and runtime are broadcast to
-// whoever happens to be subscribed and then discarded, so a lane that died
-// three seconds after birth and a lane that ran its goal loop to completion
-// leave the identical trace: none. Log it. A vanished lane is otherwise
-// unattributable after the fact, and "did something close it, or did it exit?"
-// is the first question asked every time.
-//
-// A lane's completion record is written HERE, between removing the pane from
-// the registry and announcing that it closed. That ordering is the feature:
-// the record is durable before any client is told the pane is gone and before
-// ReapIfEmpty can consider the workspace, so a finished lane's result cannot
-// be destroyed by its own cleanup.
-//
-// The early return on !ok is also load-bearing, and it is what keeps this from
-// firing on closes a human asked for. close-pane, close-workspace, and the
-// close-intent transaction all remove from the registry FIRST and then kill
-// the process; the exit that follows finds the pane already gone and stops
-// here. So records are written for process-driven exits only -- a lane that
-// ended on its own -- and closing something by hand stays exactly as
-// undramatic as it is today.
 func (s *Server) handlePaneExit(wsID string, paneID int, exitCode int, runtimeMs int64) {
-	pane, remaining, ok := s.reg.RemovePane(wsID, paneID)
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	_, remaining, ok := s.reg.RemovePane(wsID, paneID)
 	if !ok {
 		return
 	}
 	log.Printf("sessiond: pane %s/%d removed: process exited code=%d runtime=%dms remaining=%d",
 		wsID, paneID, exitCode, runtimeMs, remaining)
-	held := s.recordPaneCompletion(wsID, pane, exitCode, runtimeMs, remaining == 0)
+
 	code := exitCode
 	s.broadcast(wsID, &Message{
 		Type: TypePaneClosed, WorkspaceID: wsID, PaneID: paneID,
@@ -366,113 +309,8 @@ func (s *Server) handlePaneExit(wsID string, paneID int, exitCode int, runtimeMs
 			return
 		}
 	}
-	if held {
-		// The workspace survived a reap it would previously have lost. Every
-		// client needs the replacement list to learn it is FINISHED rather
-		// than merely empty -- without this the sidebar would show a bare
-		// zero-pane workspace, which is the old silence with extra steps.
-		s.broadcastWorkspaceList()
-	}
+
 }
-
-// recordPaneCompletion captures a finished lane and reports whether the
-// workspace is now being held open for it.
-//
-// It answers two questions in order, and the first one is a gate: did this
-// pane host an agent session at all? Only a pane with a session declaration
-// spooled against its root pid is a lane. A shell somebody typed `exit` into
-// is not a result, and turning every shell exit into a workspace that refuses
-// to close would be a worse bug than the one this fixes.
-//
-// holdWorkspace is passed rather than decided here: the workspace is held only
-// when this was its LAST pane, because the hold exists to stop a reap, and a
-// workspace with other panes in it is not being reaped. The record is written
-// either way.
-func (s *Server) recordPaneCompletion(wsID string, pane *Pane, exitCode int, runtimeMs int64, holdWorkspace bool) bool {
-	if pane == nil {
-		return false
-	}
-	declared, hosted := s.sessions.lastDeclarationFor(pane.activitySnapshot().pid)
-	if !hosted {
-		return false
-	}
-
-	info := pane.Info()
-	screen, scanned := paneFinalOutput(pane)
-	record := CompletionRecord{
-		WorkspaceID:   wsID,
-		WorkspaceName: s.reg.workspaceName(wsID),
-		PaneID:        pane.LocalID,
-		PaneTitle:     info.Title,
-		SessionID:     declared.SessionID,
-		Harness:       declared.Harness,
-		Project:       declared.Project,
-		Name:          declared.Name,
-		Label:         declared.Label,
-		Mode:          declared.Mode,
-		DoneMeans:     declared.DoneMeans,
-		Doing:         declared.Doing,
-		DeclaredState: terminalDeclaration(declared.State),
-		ExitCode:      exitCode,
-		RuntimeMs:     runtimeMs,
-		EndedAt:       time.Now().Unix(),
-		Output:        tailBytes(screen, completionOutputBytes),
-	}
-	record.Outcome = completionOutcome(record.DeclaredState, exitCode)
-	// A declared PR is the producer's own claim and outranks anything read off
-	// a screen. Nothing shipped declares one today, which is why the scan
-	// exists at all -- see completionPRFrom.
-	record.PR = declared.PR
-	if record.PR == 0 {
-		record.PR, record.PRURL = completionPRFrom(scanned)
-	}
-
-	stored := s.completions.Append(record)
-	if !holdWorkspace {
-		return false
-	}
-	return s.reg.MarkCompleted(wsID, completionMarkFor(stored))
-}
-
-// terminalDeclaration keeps only an ENDING a session actually declared.
-//
-// A `working` or `blocked` snapshot belonging to a process that is now gone is
-// a crash artifact, not a statement about how the session finished, and
-// carrying it into the record would let a lane that died mid-turn describe its
-// own ending. Empty means "declared nothing", which completionOutcome then
-// resolves from the exit code alone.
-func terminalDeclaration(state string) string {
-	if sessionStateIsTerminal(state) {
-		return state
-	}
-	return ""
-}
-
-// paneFinalOutput returns the pane's last screen and a wider window to scan
-// for artifacts.
-//
-// Two different jobs need two different amounts. The screen is what a human
-// would have been looking at when the lane ended, and it is what the record
-// shows. The scan window adds recent scrollback, because a `gh pr create` URL
-// printed several tool calls before the end has usually scrolled off -- and
-// that URL is the only first-hand evidence of the PR a lane opened.
-func paneFinalOutput(pane *Pane) (screen string, scan string) {
-	vb, ok := pane.buf.(*VTBuffer)
-	if !ok {
-		return "", ""
-	}
-	screen = vb.ScreenText()
-	history, _, _ := vb.ScrollbackPage(nil, completionScanLines)
-	if len(history) == 0 {
-		return screen, screen
-	}
-	return screen, strings.Join(history, "\n") + "\n" + screen
-}
-
-// completionScanLines bounds the scrollback consulted for artifacts. Deep
-// enough to cover the tail of an agent's last few turns, shallow enough that
-// it is a bounded read on a pane's exit path.
-const completionScanLines = 400
 
 // conn is one control connection. attached holds the workspace this connection
 // is attached to ("" when not attached); it is touched only by this conn's own
@@ -488,19 +326,6 @@ type conn struct {
 	// it is guarded by Server.mu, because the preview ticker goroutine reads
 	// it while fanning tiles out. See setPreviewOn.
 	previewOn bool
-
-	// sessionStateOn is this connection's home-view session-state opt-in.
-	// Guarded by Server.mu for the same reason as previewOn: its own ticker
-	// goroutine reads it while fanning rows out. See setSessionStateOn.
-	sessionStateOn bool
-
-	// peerPid is the pid of the process on the other end of nc, from
-	// SO_PEERCRED, or 0 when it could not be established (non-Linux, or a
-	// connection that did not arrive over a Unix socket). Read-only after
-	// newConn, so no lock: the kernel fills it in at connect time and the
-	// peer of a socket never changes. It is the unforgeable half of the
-	// self-close refusal -- see selfclose.go.
-	peerPid int
 }
 
 // clientKind names the connection for a log line. conn.kind is only set by
@@ -519,8 +344,8 @@ func newConn(s *Server, nc net.Conn) *conn {
 	// A failure here is not an error: peerPID is unavailable off Linux and for
 	// non-Unix peers by design, and every caller of peerPid treats 0 as
 	// "cannot prove anything about this peer". See selfclose.go's LIMITS note.
-	pid, _ := peerPID(nc)
-	return &conn{srv: s, nc: nc, sub: newSubscriber(nc, 0), peerPid: pid}
+
+	return &conn{srv: s, nc: nc, sub: newSubscriber(nc, 0)}
 }
 
 // serve reads frames until the connection closes, dispatching control messages
@@ -546,11 +371,7 @@ func (c *conn) serve() {
 			}
 			if p, ok := c.srv.reg.Pane(c.attached, int(paneID)); ok {
 				_, _ = p.Write(data)
-				// Only interactive (human) connections' keystrokes reclaim
-				// authority — agent (MCP) input must never do so, per the
-				// design's MCP-exclusion requirement. No resize, no
-				// broadcast: this only updates the authority pointer so a
-				// SUBSEQUENT resize/pane-focus from this conn is honored.
+
 				if c.kind == "interactive" {
 					p.TouchAuthority(c, time.Now())
 				}
@@ -571,6 +392,23 @@ func (c *conn) cleanup() {
 
 // handle dispatches one decoded control message.
 func (c *conn) handle(msg Message) {
+	c.srv.opMu.Lock()
+	defer c.srv.opMu.Unlock()
+	select {
+	case <-c.sub.Done():
+		return
+	default:
+	}
+	if len(msg.Name) > 200 || len(msg.Title) > 200 || len(msg.Layout) > 16<<10 || len(msg.WorkspaceID) > 64 || len(msg.Breakpoint) > 16 {
+		c.replyError(msg.CID, "invalid-message", "message exceeds limits")
+		return
+	}
+	if msg.Type == TypeResize || msg.Type == TypePaneFocus {
+		if msg.Cols < 2 || msg.Cols > 500 || msg.Rows < 1 || msg.Rows > 200 {
+			c.replyError(msg.CID, "invalid-size", "invalid terminal dimensions")
+			return
+		}
+	}
 	switch msg.Type {
 	case TypeCreateWorkspace:
 		id := c.srv.reg.AddWorkspace(msg.Name, msg.ClientRef)
@@ -598,10 +436,7 @@ func (c *conn) handle(msg Message) {
 	case TypeClosePane:
 		c.closePane(msg)
 	case TypeResize:
-		// Agents (MCP/automation) never claim or hold PTY-sizing authority —
-		// mirrors the same guard on TypePaneFocus. Silently ignored rather
-		// than erroring the connection, consistent with how non-
-		// authoritative resizes are already silently skipped below.
+
 		if c.attached == "" || c.kind != "interactive" {
 			return
 		}
@@ -624,9 +459,7 @@ func (c *conn) handle(msg Message) {
 			// authoritative resizes... never call pty.Setsize".
 		}
 	case TypePaneFocus:
-		// Agents (MCP/automation) never claim focus authority; silently
-		// ignore rather than erroring the connection, since a well-behaved
-		// agent should never send this but a defensive no-op is safer.
+
 		if c.attached == "" || c.kind != "interactive" {
 			return
 		}
@@ -652,6 +485,7 @@ func (c *conn) handle(msg Message) {
 		}
 		if c.srv.reg.SaveLayout(wsID, msg.Breakpoint, msg.Layout) {
 			c.reply(&Message{Type: TypeOK, CID: msg.CID})
+			c.srv.broadcast(wsID, &Message{Type: "layout-saved", WorkspaceID: wsID, Layout: msg.Layout})
 		} else {
 			c.replyError(msg.CID, CodeUnknownWorkspace, "cannot save layout")
 		}
@@ -698,10 +532,7 @@ func (c *conn) handle(msg Message) {
 		})
 	case TypeScrollbackPage:
 		c.scrollbackPage(msg)
-	case TypeReadFile:
-		c.readFile(msg)
-	case TypeListDir:
-		c.listDir(msg)
+
 	case TypePreviewSubscribe:
 		c.setPreviewOn(msg.OK)
 		// OK is unconditionally true: it acknowledges that THIS daemon
@@ -710,14 +541,8 @@ func (c *conn) handle(msg Message) {
 		// supports previews from an older one that silently ignores an
 		// unknown control type.
 		c.reply(&Message{Type: TypePreviewSubscribeResult, CID: msg.CID, OK: true})
-	case TypeSessionStateSubscribe:
-		c.setSessionStateOn(msg.OK)
-		// Unconditionally true, exactly as for preview-subscribe: the ack
-		// asserts that THIS daemon understands session-state-subscribe and
-		// applied it, which is what lets a new browser tell a daemon that
-		// supports the home view from an older one that silently drops an
-		// unknown control type.
-		c.reply(&Message{Type: TypeSessionStateSubscribeResult, CID: msg.CID, OK: true})
+	default:
+		c.replyError(msg.CID, "unknown-message", "unsupported terminal message")
 	}
 }
 
@@ -762,70 +587,6 @@ func (c *conn) scrollbackPage(msg Message) {
 	})
 }
 
-// readFile answers a TypeReadFile request with one bounded window of a file on
-// THIS machine, as text.
-//
-// Unlike every other request on this connection it is NOT scoped to an attached
-// workspace: a file has nothing to do with a workspace, and requiring an attach
-// first would make the answer depend on unrelated state. It is the same
-// exception fleet.go already makes for session state.
-//
-// Failures are reported with the stable fs-* codes rather than a generic error,
-// because "no such file", "that is a directory", "permission denied", "too
-// large" and "not text" each imply a different next move for the caller. The
-// bounds are applied in ReadFileBounded, i.e. on this side, so no client can
-// raise them.
-func (c *conn) readFile(msg Message) {
-	res, err := ReadFileBounded(msg.Path, msg.Offset, msg.Limit)
-	if err != nil {
-		c.replyFSError(msg.CID, err)
-		return
-	}
-	c.reply(&Message{
-		Type:         TypeReadFileResult,
-		CID:          msg.CID,
-		Path:         res.Path,
-		ResolvedPath: res.ResolvedPath,
-		Content:      res.Content,
-		Offset:       &res.Offset,
-		FileSize:     res.FileSize,
-		NextOffset:   res.NextOffset,
-		EOF:          res.EOF,
-		Truncated:    res.Truncated,
-	})
-}
-
-// listDir answers a TypeListDir request with a bounded, name-sorted listing of
-// a directory on THIS machine. Workspace-independent for the same reason
-// readFile is.
-func (c *conn) listDir(msg Message) {
-	res, err := ListDirBounded(msg.Path, msg.Limit)
-	if err != nil {
-		c.replyFSError(msg.CID, err)
-		return
-	}
-	c.reply(&Message{
-		Type:         TypeListDirResult,
-		CID:          msg.CID,
-		Path:         res.Path,
-		ResolvedPath: res.ResolvedPath,
-		Entries:      res.Entries,
-		Truncated:    res.Truncated,
-	})
-}
-
-// replyFSError puts a filesystem failure on the wire with its stable code
-// intact. An error that is somehow not an *FSError still gets a reply rather
-// than silence, because a caller waiting on a cid needs an answer more than it
-// needs a perfectly categorised one.
-func (c *conn) replyFSError(cid uint64, err error) {
-	if fe, ok := err.(*FSError); ok {
-		c.replyError(cid, fe.Code, fe.Msg)
-		return
-	}
-	c.replyError(cid, CodeFSBadPath, err.Error())
-}
-
 // attach attaches this connection to the requested workspace, replying with the
 // composition snapshot (or an error for an unknown workspace).
 func (c *conn) attach(msg Message) {
@@ -835,9 +596,7 @@ func (c *conn) attach(msg Message) {
 	}
 	c.kind = msg.ClientKind
 	if c.kind == "" {
-		// Backward-compat safety net: both real call sites (mcp/client.go,
-		// server/ws.go) are updated in this same change to always send an
-		// explicit ClientKind, so this default is not an expected runtime path.
+
 		c.kind = "interactive"
 	}
 	c.srv.attachConn(c, msg.WorkspaceID, msg.CID, msg.Breakpoint)
@@ -858,6 +617,8 @@ func (c *conn) createPane(msg Message) {
 		return
 	}
 	cols, rows := sizeOrDefault(msg.Cols, msg.Rows)
+	ready := make(chan struct{})
+	defer close(ready)
 	onPromptFn := func(id int, m *Message) {
 		m.WorkspaceID = wsID
 		m.PaneID = id
@@ -871,27 +632,22 @@ func (c *conn) createPane(msg Message) {
 		// Emulator reply drain goroutine in NewPane forwards query responses back to the PTY
 		// (see pane.go) so the emulator's internal io.Pipe never blocks emu.Write().
 		func(id int, data []byte) { c.srv.broadcastPaneData(wsID, id, data) },
-		func(id int, exitCode int, runtimeMs int64) { c.srv.handlePaneExit(wsID, id, exitCode, runtimeMs) },
+		func(id int, exitCode int, runtimeMs int64) {
+			<-ready
+			c.srv.handlePaneExit(wsID, id, exitCode, runtimeMs)
+		},
 		onPromptFn, // stored before readLoop starts — eliminates OSC 133 race
 		"",         // cwd: no override for a live-created pane — today's forced-$HOME behavior
+		func(data []byte, commit func()) { <-ready; c.srv.publishOutput(wsID, localID, data, commit) },
 	)
 	if err != nil {
 		c.replyError(msg.CID, CodePaneSpawnFailed, err.Error())
 		return
 	}
-	// A pane started from the home composer carries the user's first prompt in
-	// its argv, which is the only description of this work that exists yet.
-	// Labelling from it here, before the pane is ever published, is what stops
-	// the tab from reading "Pane 7" while something slower is asked for a
-	// better name. An argv that is not a recognised harness launch derives
-	// nothing and stays untitled on purpose -- see autolabel.go.
-	//
-	// Written through the derived path, never SetTitle: this is a guess, and
-	// marking it as such is what lets the session's own label refine it later
-	// while still leaving a human's rename permanent (autoname.go).
-	title := labelFromPrompt(promptFromArgv(msg.Cmd))
+
+	title := msg.Title
 	if title != "" {
-		p.setTitleDerived(title)
+		p.SetTitle(title)
 	}
 	c.srv.reg.PutPane(wsID, p)
 	c.reply(&Message{Type: TypePaneCreated, CID: msg.CID, PaneID: localID})
@@ -909,6 +665,7 @@ func (c *conn) createPane(msg Message) {
 		Placement:       msg.Placement,
 		ReferencePaneID: msg.ReferencePaneID,
 	})
+	c.srv.broadcastWorkspaceList()
 }
 
 // closePane kills the pane identified by msg.PaneID in the connection's
@@ -922,23 +679,19 @@ func (c *conn) closePane(msg Message) {
 	}
 	// Before the registry is touched: a session may not close the pane it is
 	// running in. See selfclose.go.
-	if detail, refused := c.refuseSelfClosePane(wsID, msg.PaneID); refused {
-		c.replyError(msg.CID, CodeSelfClose, detail)
-		return
-	}
+
 	p, _, ok := c.srv.reg.RemovePane(wsID, msg.PaneID)
 	if !ok {
 		// Pane already gone; send ok so the client doesn't hang.
 		c.reply(&Message{Type: TypeOK, CID: msg.CID})
 		return
 	}
-	// Logged so an explicit close is distinguishable from the exit reap in
-	// handlePaneExit. The client kind is the whole point: it says whether a
-	// human's browser, an agent's MCP tool, or a CLI invocation asked.
+
 	log.Printf("sessiond: pane %s/%d closed on request by client kind=%s", wsID, msg.PaneID, c.clientKind())
 	p.Close()
 	c.reply(&Message{Type: TypeOK, CID: msg.CID})
 	c.srv.broadcast(wsID, &Message{Type: TypePaneClosed, WorkspaceID: wsID, PaneID: msg.PaneID})
+	c.srv.broadcastWorkspaceList()
 }
 
 // closeWorkspace removes a workspace and kills its panes, then emits
@@ -949,10 +702,7 @@ func (c *conn) closePane(msg Message) {
 func (c *conn) closeWorkspace(msg Message) {
 	// Before the registry is touched: a session may not close the workspace it
 	// is running in. See selfclose.go.
-	if detail, refused := c.refuseSelfCloseWorkspace(msg.WorkspaceID); refused {
-		c.replyError(msg.CID, CodeSelfClose, detail)
-		return
-	}
+
 	panes, _, ok := c.srv.reg.CloseWorkspace(msg.WorkspaceID)
 	if !ok {
 		c.replyError(msg.CID, CodeUnknownWorkspace, "unknown workspace")
@@ -963,26 +713,9 @@ func (c *conn) closeWorkspace(msg Message) {
 	for _, p := range panes {
 		p.Close()
 	}
-	c.srv.dismissCompletions(msg.WorkspaceID)
+
 	c.reply(&Message{Type: TypeOK, CID: msg.CID})
 	c.srv.broadcastWorkspaceClosed(msg.WorkspaceID)
-}
-
-// dismissCompletions marks a workspace's pending completions as seen.
-//
-// Closing a finished workspace IS the dismissal. No new gesture is invented
-// for it: the workspace was held open so a human would notice it, and closing
-// the thing you noticed is how you say you noticed it. The record itself is
-// kept -- it is history, and history that deletes itself when acknowledged
-// would answer "what happened to lane X yesterday" with silence.
-func (s *Server) dismissCompletions(wsID string) {
-	if s.completions.AcknowledgeWorkspace(wsID) {
-		// Republish so the dismissed lane leaves the fleet on the next tick
-		// even though its row content did not change.
-		s.mu.Lock()
-		s.sessions.rearmLocked()
-		s.mu.Unlock()
-	}
 }
 
 // closeIntent performs one daemon-owned activity assessment and close
@@ -1001,11 +734,7 @@ func (c *conn) closeIntent(msg Message) {
 	// answers with a close-outcome; a confirmation ticket must never be issued
 	// for a target the caller occupies, since confirming it would still
 	// destroy the caller. See selfclose.go.
-	if detail, refused := c.refuseSelfCloseTarget(target); refused {
-		outcome := failedCloseOutcome(target, CloseFailureSelfOccupied, detail)
-		c.reply(CloseOutcomeMessage(msg.CID, outcome))
-		return
-	}
+
 	outcome := c.srv.reg.CloseIntent(target)
 	c.reply(CloseOutcomeMessage(msg.CID, outcome))
 	c.srv.broadcastCloseMutation(outcome)
@@ -1036,7 +765,7 @@ func (s *Server) broadcastCloseMutation(outcome CloseOutcome) {
 		return
 	}
 	if outcome.ReconcileAbsent && outcome.ReconcileWorkspace {
-		s.dismissCompletions(outcome.WorkspaceID)
+
 		s.broadcastWorkspaceClosed(outcome.WorkspaceID)
 		return
 	}
@@ -1050,7 +779,7 @@ func (s *Server) broadcastCloseMutation(outcome CloseOutcome) {
 	case CloseTargetWorkspace:
 		// This is the browser's close button, and therefore the dismissal
 		// gesture for a held finished workspace.
-		s.dismissCompletions(outcome.WorkspaceID)
+
 		s.broadcastWorkspaceClosed(outcome.WorkspaceID)
 	}
 }
@@ -1399,139 +1128,4 @@ func mostRecentlyWrittenPane(panes []*Pane) *Pane {
 		}
 	}
 	return best
-}
-
-// --- Session state --------------------------------------------------------
-//
-// The home view's data path, modelled on the preview pipeline immediately
-// above and sharing its guarantees: opt-in per connection, cross-workspace
-// fan-out, change-gated, and droppable.
-//
-// It differs from preview in exactly one way, and the difference is the point.
-// A preview tile is PULLED from state the daemon already owns (a pane's VT
-// buffer). Session state cannot be pulled from anything the daemon can see:
-// TIOCGPGRP reports the same foreground process group whether an agent is
-// thinking or waiting at a permission prompt. So it is PUSHED by the sessions
-// themselves, into a spool directory, and this loop's job is to read what they
-// declared and say which pane each declaration belongs to.
-
-// sessionStateTick is how often the daemon re-reads the spool directory.
-//
-// Four times slower than previewTick on purpose. A preview tile is animation
-// and wants to feel live; session state changes at human pace -- a tool starts,
-// an approval is requested, a turn ends -- and a second of latency on that is
-// imperceptible. Reading a handful of small files once a second costs nothing,
-// and costs literally nothing when no connection has opted in.
-const sessionStateTick = 1 * time.Second
-
-// setSessionStateOn records this connection's session-state opt-in.
-//
-// Opt-in is mandatory for the same reason it is for preview: the fan-out walks
-// s.conns, which includes ClientKindCLI and ClientKindAgent, and a one-shot CLI
-// invocation must never be sent home-view rows it did not ask for. It also
-// makes an old client safe by construction -- it never subscribes, so it never
-// receives anything.
-func (c *conn) setSessionStateOn(on bool) {
-	c.srv.mu.Lock()
-	defer c.srv.mu.Unlock()
-	c.sessionStateOn = on
-	if on {
-		// Re-arm the change gate so the next tick republishes the current set
-		// for this newly-subscribed connection. Without this, a client
-		// attaching to an already-running daemon would see nothing until some
-		// session happened to change state on its own.
-		c.srv.sessions.rearmLocked()
-	}
-}
-
-// sessionStateWanted reports whether any live connection has opted in.
-func (s *Server) sessionStateWanted() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for c := range s.conns {
-		if c.sessionStateOn {
-			return true
-		}
-	}
-	return false
-}
-
-// sessionStateLoop is the session-state ticker goroutine, started by
-// ListenAndServe and stopped by the same ctx cancellation that closes the
-// listener.
-func (s *Server) sessionStateLoop(ctx context.Context) {
-	ticker := time.NewTicker(sessionStateTick)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			s.emitSessionState()
-		}
-	}
-}
-
-// emitSessionState reads, joins, and fans out one tick's worth of session state.
-//
-// s.mu is never held across the slow part, following emitPreviews exactly: the
-// want-check, the collection (filesystem reads and /proc ancestor walks), and
-// the fan-out are three separate steps, so a slow disk can never stall an
-// attach, a broadcast, or another connection's request.
-func (s *Server) emitSessionState() {
-	if !s.sessionStateWanted() {
-		return // nobody subscribed: no directory read, no /proc walk, no bytes
-	}
-	// The owners map is resolved lazily by collect: on a machine with no
-	// snapshots at all, taking a full registry snapshot every second would be a
-	// cost paid for nothing.
-	rows, ok := s.sessions.collect(func() map[int]paneRef {
-		return paneOwners(s.reg.snapshotView())
-	})
-	if !ok {
-		// The spool could not be read this tick. Skip rather than publish an
-		// empty set: every frame is a whole-state document, so asserting
-		// emptiness here would blank the home view over a transient stat error.
-		return
-	}
-	// Fold in the lanes that have finished but not been dismissed. This is
-	// what makes the fleet a fleet: without it, a lane's row vanishes the
-	// instant its pane does, so `done` and `failed` are states nothing ever
-	// actually reaches -- a session simply disappears instead, and its PR
-	// with it. The rows come from the durable log, so they survive a restart
-	// of this daemon.
-	rows = mergeCompletionRows(rows, s.completions.Pending())
-	// The rows are already joined to their panes, which is the only thing
-	// naming a tab or a workspace after its session needs. Done before the
-	// publish, and outside every lock, so a tick that renames something emits
-	// the rename alongside the row that caused it rather than a tick behind
-	// it. It is a no-op on every tick that changes nothing -- see
-	// applyDerivedNames. Completion rows are included deliberately: a held
-	// workspace that never got a name should still be able to take the name
-	// of the lane that finished in it, which is the difference between the
-	// notification saying "w7" and saying what actually completed.
-	s.applyDerivedNames(rows)
-	s.publishSessionState(rows)
-}
-
-// publishSessionState commits the change gate and fans the set out to every
-// opted-in connection.
-//
-// Frames go out via enqueuePreview, which DROPS on a full queue rather than
-// disconnecting the client. That method's contract explicitly covers "any
-// future advisory push" (subscriber.go), and this is one: a backgrounded
-// browser tab must lose home-view rows, never its terminal session. Losing a
-// frame is harmless because each frame is the whole current set, so the next
-// tick repairs the view completely.
-func (s *Server) publishSessionState(rows []SessionState) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if !s.sessions.changedLocked(rows) {
-		return
-	}
-	for c := range s.conns {
-		if c.sessionStateOn {
-			c.sub.enqueuePreview(&Message{Type: TypeSessionState, Sessions: rows})
-		}
-	}
 }

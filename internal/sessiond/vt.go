@@ -57,6 +57,8 @@ const (
 //   - Heavier memory: a full cell grid (plus emulator scrollback) per pane,
 //     versus a flat byte ring.
 type VTBuffer struct {
+	stopped   bool // guarded by mu; query reader is stopped before emulator Close
+	replyDone chan struct{}
 	// mu serialises all accesses to emu.  Using our own RWMutex (rather than
 	// relying solely on SafeEmulator's internal lock) ensures that Replay's
 	// multi-step read — IsAltScreen, Scrollback, Render, CursorPosition — is
@@ -203,7 +205,7 @@ func NewVTBuffer(w, h int) *VTBuffer {
 	// configured maximum only guarantees the emulator never silently evicts a
 	// line before we have mirrored it.
 	emu.SetScrollbackSize(vtEmuScrollbackHeadroom)
-	b := &VTBuffer{emu: emu}
+	b := &VTBuffer{emu: emu, replyDone: make(chan struct{})}
 	b.scanParser = ansi.NewParser()
 	b.scanParser.SetHandler(ansi.Handler{
 		HandleEsc: func(cmd ansi.Cmd) {
@@ -270,6 +272,9 @@ func (b *VTBuffer) Read(p []byte) (int, error) {
 func (b *VTBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.stopped {
+		return len(p), nil
+	}
 	b.total += uint64(len(p))
 	savedCursor, enteredAltScreen := b.scanWriteEvents(p)
 	// Critical ordering: this check and the resulting snapshot capture MUST
@@ -311,7 +316,26 @@ func (b *VTBuffer) Resize(cols, rows int) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.stopped {
+		return
+	}
 	b.emu.Emulator.Resize(cols, rows)
+}
+
+// The upstream emulator's Close races with a blocked Read. End the sole
+// query reader through its pipe, after the PTY output pump has finished and
+// while mutations are excluded. The marker is private and never sent to the PTY.
+const queryDrainEnd = "\x00term-relay-query-reader-stop\x00"
+
+func (b *VTBuffer) stopReplies() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopped {
+		return
+	}
+	b.stopped = true
+	b.emu.SendText(queryDrainEnd)
+	<-b.replyDone
 }
 
 // Replay serializes the current emulator grid into a byte stream that, when fed

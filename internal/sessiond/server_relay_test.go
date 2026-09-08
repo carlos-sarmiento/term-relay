@@ -5,7 +5,7 @@ import (
 )
 
 // TestBrowserActionBroadcast and TestBrowserActionResultBroadcast lived here.
-// They were removed when muxterm dropped browser pane support: their subjects
+// They were removed when term-relay dropped browser pane support: their subjects
 // (TypeBrowserAction / TypeBrowserActionResult) no longer exist. The file is
 // kept — and TestLayoutCommandBroadcast below with it — because TypeLayoutCommand
 // is a surviving, unrelated relay.

@@ -1,0 +1,12 @@
+[Unit]
+Description=Term Relay terminal session daemon
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/term-relay sessiond --state %h/.local/state/term-relay/recovery.json
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+[Install]
+WantedBy=default.target

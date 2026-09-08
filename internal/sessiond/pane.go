@@ -15,40 +15,12 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// EnvPaneID is stamped into every pane process's environment with that pane's
-// local id, and is the marker that says "this process is running inside a
-// muxterm pane".
-//
-// It exists because an agent session cannot otherwise tell. The MCP server a
-// harness starts (`muxterm mcp`) is a plain child process: it sees the same
-// world whether its parent is a lane in a pane, the chief-of-staff sidecar, or
-// a shell on a laptop. That distinction decides whether the session is allowed
-// to hold close_workspace and close_pane (internal/mcp/run.go), so something
-// has to carry it, and the pane's own environment is the only channel every
-// harness already forwards -- verified against a live amplifier session, whose
-// `muxterm mcp` child inherits the full parent environment rather than the MCP
-// SDK's safe subset.
-//
-// It is ADVISORY, not a security boundary: any process can set or unset it.
-// That is fine, because it is only ever the first of two layers. The second --
-// the daemon's own refusal to let a connection close the workspace it occupies
-// (conn.refuseSelfClose in server.go) -- derives occupancy from SO_PEERCRED and
-// /proc, which the calling process cannot forge. Removing the tool is what
-// stops the honest mistake; the daemon check is what stops everything else.
-const EnvPaneID = "MUXTERM_PANE_ID"
-
 // Pane wraps exactly one PTY-backed child process. It streams output to a
 // PaneBuffer (scrollback) and an optional onData callback, accepts input,
 // resizes the PTY, and fires onExit exactly once when the process exits.
 type Pane struct {
 	LocalID int
 	Title   string // settable; OSC 0/2 title capture is a later phase
-
-	// titleOrigin says whether Title was chosen by a person or derived by the
-	// daemon, and is guarded by mu exactly like Title itself -- the two are
-	// one fact and must never be read apart. See autoname.go for why a name
-	// without provenance cannot be safely re-derived.
-	titleOrigin nameOrigin
 
 	// targetGeneration is assigned by Registry.PutPane and changes whenever a
 	// pane registry identity is replaced. It is read only while Registry.mu is
@@ -70,43 +42,23 @@ type Pane struct {
 	buf       PaneBuffer
 	startTime time.Time
 
-	// activityMu guards the current root-process generation and its streaming
-	// shell-lifecycle parser/evidence. Lifecycle output is written by readLoop
-	// while close transactions may classify concurrently.
+	// activityMu guards process identity and input revisions used by close tickets.
 	activityMu       sync.Mutex
 	rootPID          int
 	rootGeneration   uint64
-	rootStartedAt    time.Time
 	rootExited       bool
-	lifecycleSource  shellLifecycleSource
-	lifecycleParser  shellLifecycleParser
-	lifecycle        lifecycleEvidence
-	lifecycleParsing bool
 	activityRevision uint64
 
-	// previewMu guards the sidebar-preview output signal, deliberately NOT
-	// activityMu: activityMu guards the close-safety activity classifier, which
-	// is authoritative state (see AGENTS.md "Pane activity ownership"). A
-	// cosmetic preview must not be able to contend with — or be mistaken for —
-	// that.
-	//
-	// lastWrite is the first output timestamp in sessiond: "activity" here has
-	// always been an idle/busy/unknown classifier, never an output tracker. The
-	// preview ticker uses it to pick each workspace's most-active pane.
-	// previewSeq bumps on every PTY read and is the cheap dirty signal that
-	// lets the ticker skip a workspace that has produced nothing since the last
-	// tile.
 	previewMu  sync.Mutex
 	lastWrite  time.Time
 	previewSeq uint64
 
 	onData      func(localID int, data []byte)
+	publish     func(data []byte, commit func())
 	onExit      func(localID int, exitCode int, runtimeMilliseconds int64)
 	onPromptPtr atomic.Pointer[func(int, *Message)] // written once (createPane), read by readLoop
 
-	closeOnce              sync.Once
-	integrationCleanupOnce sync.Once
-	integrationCleanup     func()
+	closeOnce sync.Once
 }
 
 // resolveArgv returns argv unchanged, or a login-shell invocation when argv is
@@ -116,7 +68,7 @@ type Pane struct {
 // ~/.bash_profile, ~/.profile etc., giving users the same environment they get
 // in Ghostty, iTerm2, tmux, and SSH interactive sessions. Without -l, PATH
 // additions from tools like brew, nvm, pyenv and rbenv are missing — especially
-// important when muxterm runs as a launchd service with a sparse environment.
+// important when term-relay runs as a launchd service with a sparse environment.
 //
 // bash special-case: a bash login shell (bash -l) sources the profile chain
 // (~/.bash_profile, ~/.bash_login, or ~/.profile — whichever is found first)
@@ -137,27 +89,11 @@ func resolveArgv(argv []string) []string {
 		shell = "/bin/sh"
 	}
 	if filepath.Base(shell) == "bash" {
-		return []string{shell, "-l", "-c", fmt.Sprintf("exec %s -i", shell)}
+		return []string{shell, "-l", "-c", "exec \"$0\" -i", shell}
 	}
 	return []string{shell, "-l"}
 }
 
-// NewPane starts a child process attached to a new PTY sized cols x rows and
-// begins streaming its output. buf may be nil (a default VTBuffer is used);
-// onData, onExit, and onPrompt may be nil.
-//
-// onPrompt is stored before the readLoop goroutine starts to eliminate the
-// race between the shell emitting OSC 133;D (prompt-ready signal) and the
-// caller registering the callback after NewPane returns. Without this, the
-// first prompt can fire while onPromptPtr is still nil and TypeShellPrompt
-// is silently dropped — causing clients that wait on TypeShellPrompt (e.g.
-// amplifier-app-cli) to hang indefinitely.
-//
-// cwd overrides the child's working directory. Empty string preserves
-// today's behavior for every existing caller: unconditionally forced to
-// $HOME (see below). A non-empty value is used verbatim instead — the only
-// caller that passes one is the session-restore applier (snapshot.go),
-// restarting a pane in the directory it was last seen in.
 func NewPane(
 	localID int,
 	argv []string,
@@ -167,7 +103,11 @@ func NewPane(
 	onExit func(localID int, exitCode int, runtimeMilliseconds int64),
 	onPrompt func(localID int, msg *Message),
 	cwd string,
+	publish ...func(data []byte, commit func()),
 ) (*Pane, error) {
+	if cols < 2 || cols > 500 || rows < 1 || rows > 200 {
+		return nil, fmt.Errorf("invalid terminal dimensions")
+	}
 	if buf == nil {
 		// Production default: VTBuffer (screen-state replay). Raw byte replay
 		// (RawBuffer) garbles the terminal on reconnect when the client's
@@ -178,19 +118,10 @@ func NewPane(
 		// docs/plans/2026-06-01-session-persistence-design.md.
 		buf = NewVTBuffer(cols, rows)
 	}
-	launch, err := preparePaneLaunch(argv)
-	if err != nil {
-		return nil, err
-	}
-
-	c := exec.Command(launch.argv[0], launch.argv[1:]...)
+	argv = resolveArgv(argv)
+	c := exec.Command(argv[0], argv[1:]...)
 	c.Env = append(os.Environ(), "TERM=xterm-256color")
-	// Every pane, not just lanes spawned by spawn_lane. A pane is a pane
-	// however it was created, and an agent started by hand inside one can
-	// destroy its own workspace exactly as readily as a delegated one. See
-	// EnvPaneID.
-	c.Env = append(c.Env, EnvPaneID+"="+strconv.Itoa(localID))
-	c.Env = append(c.Env, launch.env...)
+
 	if cwd != "" {
 		// Restore path: reopen the pane in the directory it was last seen
 		// in, rather than forcing $HOME.
@@ -201,26 +132,25 @@ func NewPane(
 
 	ptmx, err := pty.StartWithSize(c, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
 	if err != nil {
-		if launch.cleanup != nil {
-			launch.cleanup()
-		}
 		return nil, fmt.Errorf("sessiond: start pane pty: %w", err)
 	}
 	startedAt := time.Now()
 
 	p := &Pane{
-		LocalID:            localID,
-		cols:               cols,
-		rows:               rows,
-		cmd:                c,
-		ptmx:               ptmx,
-		buf:                buf,
-		startTime:          startedAt,
-		onData:             onData,
-		onExit:             onExit,
-		integrationCleanup: launch.cleanup,
+		LocalID:   localID,
+		cols:      cols,
+		rows:      rows,
+		cmd:       c,
+		ptmx:      ptmx,
+		buf:       buf,
+		startTime: startedAt,
+		onData:    onData,
+		onExit:    onExit,
 	}
-	generation := p.bindRootProcess(c.Process.Pid, launch.source, launch.token, startedAt)
+	if len(publish) > 0 {
+		p.publish = publish[0]
+	}
+	generation := p.bindRootProcess(c.Process.Pid)
 	if onPrompt != nil {
 		p.onPromptPtr.Store(&onPrompt)
 	}
@@ -268,6 +198,11 @@ func forwardQueryReplies(ptmx *os.File, buf *VTBuffer) {
 	chunk := make([]byte, 4096)
 	for {
 		n, err := buf.Read(chunk)
+		if string(chunk[:n]) == queryDrainEnd {
+			_ = buf.emu.Close()
+			close(buf.replyDone)
+			return
+		}
 		if n > 0 && slaveIsRawNoEcho(ptmx) {
 			_, _ = ptmx.Write(chunk[:n])
 		}
@@ -371,18 +306,21 @@ func (p *Pane) readLoop(generation uint64) {
 		n, err := p.ptmx.Read(chunk)
 		if n > 0 {
 			data := chunk[:n]
-			p.observeLifecycleData(generation, data, time.Now())
 			if code, prompted := scanOSC133(data); prompted {
 				if fn := p.onPromptPtr.Load(); fn != nil {
 					(*fn)(p.LocalID, &Message{Type: TypeShellPrompt, ExitCode: code})
 				}
 			}
-			_, _ = p.buf.Write(data)
-			p.noteWrite(time.Now())
-			if p.onData != nil {
-				cp := make([]byte, n)
-				copy(cp, data)
-				p.onData(p.LocalID, cp)
+			commit := func() { _, _ = p.buf.Write(data); p.noteWrite(time.Now()) }
+			if p.publish != nil {
+				p.publish(data, commit)
+			} else {
+				commit()
+				if p.onData != nil {
+					cp := make([]byte, n)
+					copy(cp, data)
+					p.onData(p.LocalID, cp)
+				}
 			}
 		}
 		if err != nil {
@@ -390,8 +328,11 @@ func (p *Pane) readLoop(generation uint64) {
 		}
 	}
 	err2 := p.cmd.Wait()
+	_ = p.ptmx.Close()
+	if b, ok := p.buf.(*VTBuffer); ok {
+		b.stopReplies()
+	}
 	p.markRootExited(generation)
-	p.cleanupIntegration()
 	exitCode := 0
 	if p.cmd.ProcessState != nil {
 		exitCode = p.cmd.ProcessState.ExitCode()
@@ -427,6 +368,9 @@ func (p *Pane) PreviewActivity() (lastWrite time.Time, seq uint64) {
 // Write sends input to the child's stdin (the PTY master).
 // A pane with no PTY (ptmx == nil) silently discards input.
 func (p *Pane) Write(input []byte) (int, error) {
+	p.activityMu.Lock()
+	p.activityRevision++
+	p.activityMu.Unlock()
 	if p.ptmx == nil {
 		return 0, nil // no PTY attached
 	}
@@ -437,7 +381,11 @@ func (p *Pane) Write(input []byte) (int, error) {
 // buffer so that grid-aware implementations (VTBuffer) can resize their
 // internal cell grid to match.
 func (p *Pane) Resize(cols, rows int) error {
+	if cols < 2 || cols > 500 || rows < 1 || rows > 200 {
+		return fmt.Errorf("invalid terminal dimensions")
+	}
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	// Idempotent: if the dimensions are unchanged, skip pty.Setsize entirely.
 	// Setsize delivers SIGWINCH, which makes the shell redraw its prompt; those
 	// redraw bytes are appended to the scrollback buffer. A client re-attaching
@@ -445,12 +393,10 @@ func (p *Pane) Resize(cols, rows int) error {
 	// this guard every attach injects a redundant prompt redraw that accumulates
 	// in the buffer (one stray prompt fragment per refresh).
 	if cols == p.cols && rows == p.rows {
-		p.mu.Unlock()
 		return nil
 	}
 	p.cols = cols
 	p.rows = rows
-	p.mu.Unlock()
 	if p.ptmx == nil {
 		return nil // no PTY to resize
 	}
@@ -535,66 +481,10 @@ func (p *Pane) Seq() uint64 {
 	return p.buf.Seq()
 }
 
-// SetTitle sets the pane's display title under lock and records it as a
-// deliberate choice, which makes it permanent as far as the deriver is
-// concerned. This is the setter behind the public rename verb (rename-pane,
-// reached from the browser, the CLI, and MCP) and it is the ONLY way a title
-// becomes explicit -- anything the daemon works out for itself goes through
-// setTitleDerived instead, so the two intents cannot be confused at a call
-// site.
 func (p *Pane) SetTitle(name string) {
-	p.setTitle(name, originExplicit)
-}
-
-// setTitleDerived offers a title the daemon derived, and reports whether the
-// pane took it. It declines -- silently, and returning false -- when a person
-// has already named this pane, and when the title already reads exactly this.
-// Callers broadcast if and only if it returns true; see applyDerivedNames for
-// why that is what keeps a once-a-second pass quiet.
-func (p *Pane) setTitleDerived(name string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if !acceptsRefinedDerivedName(p.Title, p.titleOrigin, name) {
-		return false
-	}
 	p.Title = name
-	p.titleOrigin = originDerived
-	return true
-}
-
-// setTitle is the one place Title and its provenance are written, so they can
-// never drift apart.
-func (p *Pane) setTitle(name string, origin nameOrigin) {
-	p.mu.Lock()
-	p.Title = name
-	p.titleOrigin = origin
-	p.mu.Unlock()
-}
-
-// titleAndOriginSnapshot returns the current title together with who chose it,
-// read in ONE acquisition of the lock that owns both.
-//
-// The pairing is the whole point, and reading them separately is a real bug
-// rather than a tidiness question. setTitle writes the two fields as one
-// transaction, so a rename landing between two separate reads yields the title
-// from before it and the provenance from after: a derived name tagged
-// "explicit". restorePane then writes that pair back faithfully, and from then
-// on acceptsRefinedDerivedName declines forever -- the deriver is locked out of
-// a name no person ever chose, permanently, with nothing on screen to say why.
-//
-// Note this got worse when provenance arrived. Before, a torn read cost a stale
-// title that the next labelling tick simply overwrote; the pane self-corrected
-// within a second. Now the same tear is preserved across restarts and disables
-// the mechanism that used to repair it. The window is not as narrow as it
-// looks, either -- capturePaneSnapshot copies a full replay buffer between the
-// two reads.
-//
-// The workspace side already gets this right: snapshotView copies Name and
-// NameOrigin together under the registry lock. This is the pane equivalent.
-func (p *Pane) titleAndOriginSnapshot() (string, nameOrigin) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.Title, p.titleOrigin
 }
 
 // Info returns a frozen snapshot of this pane's identity and dimensions.
@@ -619,15 +509,6 @@ func (p *Pane) Close() {
 		}
 		if p.ptmx != nil {
 			_ = p.ptmx.Close()
-		}
-		p.cleanupIntegration()
-	})
-}
-
-func (p *Pane) cleanupIntegration() {
-	p.integrationCleanupOnce.Do(func() {
-		if p.integrationCleanup != nil {
-			p.integrationCleanup()
 		}
 	})
 }

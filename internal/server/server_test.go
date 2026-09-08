@@ -1,56 +1,230 @@
 package server
 
 import (
+	"context"
+	"encoding/binary"
 	"encoding/json"
-	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
+
+	"github.com/coder/websocket"
+	"term-relay/internal/sessiond"
 )
 
-func TestHealthEndpoint(t *testing.T) {
-	srv := New(Config{})
-
-	req := httptest.NewRequest(http.MethodGet, "/api/health", nil)
-	w := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(w, req)
-
-	resp := w.Result()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+func testConfig() Config {
+	return Config{PublicOrigin: "https://terminal.example.test", TrustedProxyIPs: []string{"192.0.2.2"}, AllowedUsers: []string{"owner@example.test"}, SessionSocket: "/nonexistent"}
+}
+func testServer(t *testing.T, cfg Config) *Server {
+	t.Helper()
+	s, err := New(cfg, fstest.MapFS{"index.html": {Data: []byte("terminal")}}, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	return s
+}
 
-	var body map[string]string
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("decode JSON: %v", err)
-	}
-	if body["status"] != "ok" {
-		t.Errorf("status = %q, want %q", body["status"], "ok")
+func TestProxyBoundary(t *testing.T) {
+	s := testServer(t, testConfig())
+	for _, tc := range []struct {
+		name, peer, host, user, method, path, origin string
+		status                                       int
+	}{
+		{"authenticated", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "GET", "/", "", 200},
+		{"loopback has no exemption", "127.0.0.1:1234", "terminal.example.test", "owner@example.test", "GET", "/", "", 403},
+		{"unrelated container", "192.0.2.3:1234", "terminal.example.test", "owner@example.test", "GET", "/", "", 403},
+		{"missing identity", "192.0.2.2:1234", "terminal.example.test", "", "GET", "/", "", 403},
+		{"different user", "192.0.2.2:1234", "terminal.example.test", "other@example.test", "GET", "/", "", 403},
+		{"wrong host", "192.0.2.2:1234", "attacker.example.test", "owner@example.test", "GET", "/", "", 403},
+		{"no HTTP mutations", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "POST", "/api/update/apply", "", 405},
+		{"no AI API", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "GET", "/api/ai/status", "", 404},
+		{"cross origin websocket", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "GET", "/ws", "https://evil.example.test", 403},
+		{"missing origin websocket", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "GET", "/ws", "", 403},
+		{"null origin websocket", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "GET", "/ws", "null", 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(tc.method, tc.path, nil)
+			r.RemoteAddr = tc.peer
+			r.Host = tc.host
+			r.Header.Set("X-Forwarded-User", tc.user)
+			r.Header.Set("X-Forwarded-For", "192.0.2.2")
+			r.Header.Set("Origin", tc.origin)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body)
+			}
+			if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Security-Policy") == "" {
+				t.Fatal("missing browser hardening")
+			}
+		})
 	}
 }
 
-func TestStaticFileServing(t *testing.T) {
-	staticFS := fstest.MapFS{
-		"index.html": &fstest.MapFile{Data: []byte("<h1>Hello</h1>")},
+func TestInvalidConfigurationFailsClosed(t *testing.T) {
+	for _, mutate := range []func(*Config){func(c *Config) { c.TrustedProxyIPs = nil }, func(c *Config) { c.AllowedUsers = nil }, func(c *Config) { c.PublicOrigin = "http://terminal.example.test" }, func(c *Config) { c.PublicOrigin = "https://terminal.example.test/path" }, func(c *Config) { c.TrustedProxyIPs = []string{"192.0.2.0/24"} }, func(c *Config) { c.ProxyTokenFile = "secret" }} {
+		c := testConfig()
+		mutate(&c)
+		if _, err := New(c, fstest.MapFS{}, nil); err == nil {
+			t.Fatal("accepted unsafe/incomplete configuration")
+		}
 	}
+}
 
-	srv := New(Config{StaticFS: staticFS, NoAuth: true})
-
-	req := httptest.NewRequest(http.MethodGet, "/", nil)
+func TestRejectSpoofedIdentityAndMissingProxyToken(t *testing.T) {
+	cfg := testConfig()
+	s := testServer(t, cfg)
+	r := httptest.NewRequest("GET", "/", nil)
+	r.Host = "terminal.example.test"
+	r.RemoteAddr = "192.0.2.2:123"
+	r.Header.Add("X-Forwarded-User", "owner@example.test")
+	r.Header.Add("X-Forwarded-User", "attacker@example.test")
 	w := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(w, req)
-
-	resp := w.Result()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	s.ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatal("accepted duplicate identity")
 	}
-
-	bodyBytes, err := io.ReadAll(resp.Body)
+	cfg.ProxyTokenFile = "configured"
+	s, err := New(cfg, fstest.MapFS{}, []byte(strings.Repeat("a", 32)))
 	if err != nil {
-		t.Fatalf("read body: %v", err)
+		t.Fatal(err)
 	}
-	if string(bodyBytes) != "<h1>Hello</h1>" {
-		t.Errorf("body = %q, want %q", string(bodyBytes), "<h1>Hello</h1>")
+	r.Header.Set("X-Forwarded-User", "owner@example.test")
+	w = httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Fatal("accepted missing proxy token")
+	}
+}
+
+func TestBrowserVocabulary(t *testing.T) {
+	for _, name := range []string{"cos-message", "read-file", "spawn-lane", "session-state-subscribe", "tunnel-create", "close-pane"} {
+		if browserMessage(&sessiond.Message{Type: name}) {
+			t.Fatalf("accepted %s", name)
+		}
+	}
+	if browserMessage(&sessiond.Message{Type: "resize", Cols: 100000, Rows: 24}) {
+		t.Fatal("unbounded dimensions")
+	}
+}
+
+// This crosses the real auth middleware, WebSocket relay, Unix protocol and PTY.
+func TestTwoBrowsersShareShellAndReconnect(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	sock := filepath.Join(t.TempDir(), "run", "sessiond.sock")
+	daemon, err := sessiond.NewServer(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- daemon.ListenAndServe(ctx) }()
+	t.Cleanup(func() { cancel(); <-done; daemon.ClosePanes() })
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		c, err := net.Dial("unix", sock)
+		if err == nil {
+			c.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal(err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cfg := testConfig()
+	cfg.TrustedProxyIPs = []string{"127.0.0.1"}
+	cfg.SessionSocket = sock
+	s := testServer(t, cfg)
+	httpSrv := httptest.NewServer(s)
+	defer httpSrv.Close()
+	dial := func() *websocket.Conn {
+		t.Helper()
+		headers := http.Header{"Origin": []string{cfg.PublicOrigin}, "X-Forwarded-User": []string{"owner@example.test"}}
+		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpSrv.URL, "http")+"/ws", &websocket.DialOptions{HTTPHeader: headers, Host: s.origin.Host})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { ws.CloseNow() })
+		return ws
+	}
+	a, b := dial(), dial()
+	send := func(ws *websocket.Conn, m sessiond.Message) {
+		t.Helper()
+		buf, _ := json.Marshal(m)
+		if err := ws.Write(ctx, websocket.MessageText, buf); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctrl := func(ws *websocket.Conn, typ string) sessiond.Message {
+		t.Helper()
+		for {
+			mt, buf, err := ws.Read(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mt == websocket.MessageText {
+				var m sessiond.Message
+				json.Unmarshal(buf, &m)
+				if m.Type == typ {
+					return m
+				}
+			}
+		}
+	}
+	send(a, sessiond.Message{Type: "list-workspaces"})
+	list := ctrl(a, "workspace-list")
+	id := list.Workspaces[0].WorkspaceID
+	for _, ws := range []*websocket.Conn{a, b} {
+		send(ws, sessiond.Message{Type: "attach", WorkspaceID: id})
+		ctrl(ws, "composition")
+	}
+	send(a, sessiond.Message{Type: "create-pane"})
+	created := ctrl(a, "pane-added")
+	ctrl(b, "pane-added")
+	write := func(ws *websocket.Conn, text string) {
+		t.Helper()
+		data := make([]byte, 4+len(text))
+		binary.LittleEndian.PutUint32(data, uint32(created.PaneID))
+		copy(data[4:], text)
+		if err := ws.Write(ctx, websocket.MessageBinary, data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	contains := func(ws *websocket.Conn, want string) {
+		t.Helper()
+		var out strings.Builder
+		for {
+			mt, data, err := ws.Read(ctx)
+			if err != nil {
+				t.Fatalf("waiting for %q: %v", want, err)
+			}
+			if mt == websocket.MessageBinary && len(data) >= 4 {
+				out.Write(data[4:])
+				if strings.Contains(out.String(), want) {
+					return
+				}
+			}
+		}
+	}
+	write(a, "printf 'relay_%s\\n' alpha\r")
+	contains(a, "relay_alpha")
+	contains(b, "relay_alpha")
+	a.CloseNow()
+	a = dial()
+	send(a, sessiond.Message{Type: "attach", WorkspaceID: id})
+	ctrl(a, "composition")
+	contains(a, "relay_alpha")
+	write(b, "printf 'relay_%s\\n' beta\r")
+	contains(a, "relay_beta")
+	contains(b, "relay_beta")
+	send(b, sessiond.Message{Type: "pane-focus", PaneID: created.PaneID, Cols: 100, Rows: 35})
+	resized := ctrl(a, "pane-resized")
+	if resized.Cols != 100 || resized.Rows != 35 {
+		t.Fatal("size did not propagate")
 	}
 }

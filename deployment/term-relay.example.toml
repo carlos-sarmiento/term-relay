@@ -1,0 +1,16 @@
+# Replace the hostname and identity before starting the service.
+listen = "0.0.0.0:8321"
+public_origin = "https://term-relay.example.test"
+
+# Exact TCP peer addresses, never X-Forwarded-For. A reverse proxy often has
+# a fixed address such as 192.0.2.2. Verify the peer seen on this host.
+trusted_proxy_ips = ["192.0.2.2"]
+allowed_users = ["owner@example.test"]
+max_connection_minutes = 15
+
+# Default session socket follows XDG_RUNTIME_DIR. Set this only when needed:
+# session_socket = "/run/user/1000/term-relay/sessiond.sock"
+
+# Optional secret injected by a Traefik headers middleware AFTER forward-auth.
+# Use a private file holding at least 32 random bytes, never a browser token.
+# proxy_token_file = "/path/to/private/proxy-token"

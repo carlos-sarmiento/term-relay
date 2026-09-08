@@ -9,7 +9,7 @@ import (
 
 // captureLog redirects the standard logger for the duration of a test and
 // returns the accumulated output. The daemon logs to the standard logger
-// (journald captures it under muxterm-sessiond.service), so that is what a
+// (journald captures it under term-relay-sessiond.service), so that is what a
 // test has to read to prove an event is attributable in production.
 func captureLog(t *testing.T) *bytes.Buffer {
 	t.Helper()
@@ -25,23 +25,12 @@ func captureLog(t *testing.T) *bytes.Buffer {
 	return &buf
 }
 
-// TestPaneExitReapIsLogged pins the answer to the question this file exists
-// for: when a lane's agent process exits, muxterm removes the pane and -- if
-// that was the workspace's last pane -- the workspace with it, WITHOUT anyone
-// having asked. That behaviour is deliberate and stays. What is not acceptable
-// is that it used to happen in total silence, which made a lane that crashed
-// three seconds after birth indistinguishable, after the fact, from one that
-// ran its goal loop to completion and from one an agent explicitly closed.
-//
-// If this test fails because the log lines moved, move the test. If it fails
-// because they were deleted, do not delete the test -- the silence is the bug.
 func TestPaneExitReapIsLogged(t *testing.T) {
 	srv, err := NewServer(t.TempDir() + "/sessiond.sock")
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
 
-	// One workspace, one pane: exactly the shape spawn-lane creates.
 	wsID := srv.reg.AddWorkspace("lane under test", "")
 	paneID, ok := srv.reg.AllocPaneID(wsID)
 	if !ok {
@@ -76,10 +65,6 @@ func TestPaneExitReapIsLogged(t *testing.T) {
 	}
 }
 
-// TestPaneExitWithSurvivingPaneDoesNotReap guards the other half: a lane is
-// only destroyed when its LAST pane exits. A workspace with a second pane
-// keeps living, and must not emit a reap line that would send a future
-// investigator chasing a workspace that is still there.
 func TestPaneExitWithSurvivingPaneDoesNotReap(t *testing.T) {
 	srv, err := NewServer(t.TempDir() + "/sessiond.sock")
 	if err != nil {

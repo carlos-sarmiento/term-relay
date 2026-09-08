@@ -1,6 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="muxterm">
-  <rect width="512" height="512" rx="96" fill="#1a1b26"/>
-  <rect x="24" y="24" width="464" height="464" rx="76" fill="none" stroke="#292e42" stroke-width="4"/>
-  <polyline points="156,176 250,256 156,336" fill="none" stroke="#7aa2f7" stroke-width="40" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="288" y="316" width="120" height="36" rx="10" fill="#9ece6a"/>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#142221"/><path d="m15 19 12 13-12 13m20 0h14" fill="none" stroke="#83d7b5" stroke-width="6" stroke-linecap="round" stroke-linejoin="round"/></svg>

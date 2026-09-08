@@ -16,29 +16,11 @@ type Workspace struct {
 	Layouts    map[string]string // breakpoint label -> opaque dockview layout JSON
 	nextPaneID int
 
-	// nameOrigin says whether Name was chosen by a person or derived by the
-	// daemon. Guarded by Registry.mu like every other field here, written only
-	// through the setters in workspace.go, and read only to persist it into a
-	// snapshot -- a workspace's derived name is written at most once, and that
-	// decision is made from Name being empty, not from this. See autoname.go.
-	nameOrigin nameOrigin
-
 	// generation identifies this workspace instance even if an id were ever
 	// reused. membershipGeneration advances on every pane-map mutation. Both are
 	// daemon-owned close-ticket bindings and never cross the wire.
 	generation           uint64
 	membershipGeneration uint64
-
-	// completion holds a finished lane's result for a workspace that is now
-	// empty. While it is set, ReapIfEmpty declines to remove the workspace --
-	// that is the whole of "no silent reap". It is cleared when a new pane
-	// arrives (the workspace is in use again) and the workspace is removed
-	// outright when a human dismisses it via the ordinary close path.
-	//
-	// Set only for a workspace whose pane hosted an agent session. A
-	// workspace that emptied for any other reason has nil here and is reaped
-	// exactly as before.
-	completion *WorkspaceCompletion
 }
 
 // Registry is the single source of truth for workspaces and their panes. All
@@ -71,22 +53,14 @@ func NewRegistry() *Registry {
 	}
 }
 
-// addWorkspaceLocked allocates a new workspace id, inserts the workspace, and
-// returns its id. The caller must hold r.mu. It is shared by AddWorkspace and
-// the lifecycle helpers in workspace.go.
-//
-// A name supplied at creation is explicit: the only caller that passes a
-// non-empty one is a client acting on somebody's create-workspace request, and
-// the cold-start/reap defaults pass "" -- which the deriver may fill in later
-// precisely because it is empty, whatever its provenance says.
 func (r *Registry) addWorkspaceLocked(name, clientRef string) string {
 	r.nextWSID++
 	r.nextWorkspaceGeneration++
 	id := fmt.Sprintf("w%d", r.nextWSID)
 	r.workspaces[id] = &Workspace{
-		ID:         id,
-		Name:       name,
-		nameOrigin: originExplicit,
+		ID:   id,
+		Name: name,
+
 		ClientRef:  clientRef,
 		Panes:      make(map[int]*Pane),
 		Layouts:    make(map[string]string),
@@ -131,7 +105,6 @@ func (r *Registry) List() []WorkspaceInfo {
 			Name:        ws.Name,
 			ClientRef:   ws.ClientRef,
 			PaneCount:   len(ws.Panes),
-			Completion:  ws.completion,
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -171,49 +144,8 @@ func (r *Registry) PutPane(wsID string, p *Pane) bool {
 	// dismissal as closing it, and leaving a stale "finished" badge on a
 	// workspace with live work in it would be worse than no badge at all.
 	// The durable record is untouched; only the badge and the reap hold go.
-	ws.completion = nil
+
 	return true
-}
-
-// MarkCompleted attaches a finished lane's result to a workspace, which also
-// suspends auto-reap for it. It returns false for an unknown workspace.
-//
-// Called from the pane-exit path before the pane-closed broadcast, so the
-// workspace-list snapshot any client takes after that broadcast already
-// carries the annotation.
-func (r *Registry) MarkCompleted(wsID string, completion *WorkspaceCompletion) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	ws, ok := r.workspaces[wsID]
-	if !ok {
-		return false
-	}
-	ws.completion = completion
-	return true
-}
-
-// workspaceName returns wsID's display name, or "" for an unknown workspace.
-// Used by the completion path to capture a name into a record while the
-// workspace still exists, since the record outlives it.
-func (r *Registry) workspaceName(wsID string) string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	ws, ok := r.workspaces[wsID]
-	if !ok {
-		return ""
-	}
-	return ws.Name
-}
-
-// Completion returns the finished-lane annotation for wsID, or nil.
-func (r *Registry) Completion(wsID string) *WorkspaceCompletion {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	ws, ok := r.workspaces[wsID]
-	if !ok {
-		return nil
-	}
-	return ws.completion
 }
 
 // Pane returns the pane paneID within wsID and whether it exists.
@@ -297,13 +229,6 @@ func (r *Registry) Layout(wsID, breakpoint string) string {
 	return ws.Layouts[breakpoint]
 }
 
-// RenamePane sets the title of a pane. Returns false for an unknown workspace
-// or pane.
-//
-// This is the public rename verb: whoever reaches it (browser dblclick, CLI,
-// MCP) is stating a title deliberately, so the title becomes explicit and the
-// deriver leaves it alone from here on. Names the daemon works out for itself
-// take renamePaneDerived instead.
 func (r *Registry) RenamePane(wsID string, paneID int, name string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -317,30 +242,6 @@ func (r *Registry) RenamePane(wsID string, paneID int, name string) bool {
 	}
 	p.SetTitle(name)
 	return true
-}
-
-// renamePaneDerived offers a daemon-derived title to a pane and reports
-// whether the pane's title actually CHANGED -- false for an unknown workspace
-// or pane, for a pane a person has already named, and for a title that is
-// already exactly this.
-//
-// The return value is the whole contract: callers broadcast only on true, so
-// re-offering the same label every second costs nothing. Pane.setTitleDerived
-// takes the pane's own mu while r.mu is held, which is the same order
-// PaneInfos already uses and is safe for the same reason -- Pane never calls
-// back into Registry.
-func (r *Registry) renamePaneDerived(wsID string, paneID int, name string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	ws, ok := r.workspaces[wsID]
-	if !ok {
-		return false
-	}
-	p, ok := ws.Panes[paneID]
-	if !ok {
-		return false
-	}
-	return p.setTitleDerived(name)
 }
 
 // RemovePane deletes paneID from wsID and returns the removed pane, the number
@@ -376,13 +277,9 @@ func (r *Registry) removePaneLocked(wsID string, paneID int) (*Pane, int, bool) 
 type workspaceLiveView struct {
 	ID   string
 	Name string
-	// NameOrigin travels with Name because the snapshot writer persists both:
-	// a name restored without its provenance is a name the deriver is free to
-	// overwrite on the next tick, which is how a crash-recovery restart would
-	// otherwise eat a rename somebody typed before the crash.
-	NameOrigin nameOrigin
-	Layout     map[string]string
-	Panes      []*Pane
+
+	Layout map[string]string
+	Panes  []*Pane
 }
 
 // snapshotView returns a deterministic, point-in-time view of every
@@ -420,7 +317,7 @@ func (r *Registry) snapshotView() []workspaceLiveView {
 			layout[k] = v
 		}
 
-		out = append(out, workspaceLiveView{ID: id, Name: ws.Name, NameOrigin: ws.nameOrigin, Layout: layout, Panes: panes})
+		out = append(out, workspaceLiveView{ID: id, Name: ws.Name, Layout: layout, Panes: panes})
 	}
 	return out
 }
