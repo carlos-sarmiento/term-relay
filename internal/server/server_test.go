@@ -62,6 +62,9 @@ func TestProxyBoundary(t *testing.T) {
 			if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Security-Policy") == "" {
 				t.Fatal("missing browser hardening")
 			}
+			if got := w.Header().Get("Permissions-Policy"); !strings.Contains(got, "clipboard-read=(self)") || !strings.Contains(got, "clipboard-write=(self)") {
+				t.Fatalf("clipboard permissions policy = %q", got)
+			}
 		})
 	}
 }
