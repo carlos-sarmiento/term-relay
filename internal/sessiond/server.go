@@ -651,6 +651,7 @@ func (c *conn) createPane(msg Message) {
 	ready := make(chan struct{})
 	defer close(ready)
 	onPromptFn := func(id int, m *Message) {
+		c.refreshDefaultPaneTitle(wsID, id)
 		m.WorkspaceID = wsID
 		m.PaneID = id
 		c.srv.broadcast(wsID, m)
@@ -684,7 +685,10 @@ func (c *conn) createPane(msg Message) {
 
 	title := msg.Title
 	if title == "" {
-		title = c.defaultPaneTitle(wsID)
+		title = paneDirectoryName(p)
+		if title == "" {
+			title = c.defaultPaneTitle(wsID)
+		}
 	}
 	if title != "" {
 		if msg.Title != "" {
@@ -710,6 +714,19 @@ func (c *conn) createPane(msg Message) {
 		ReferencePaneID: msg.ReferencePaneID,
 	})
 	c.srv.broadcastWorkspaceList()
+}
+
+func (c *conn) refreshDefaultPaneTitle(wsID string, paneID int) {
+	p, ok := c.srv.reg.Pane(wsID, paneID)
+	if !ok || p.TitleExplicit() {
+		return
+	}
+	title := paneDirectoryName(p)
+	if title == "" || title == p.Info().Title {
+		return
+	}
+	p.SetDefaultTitle(title)
+	c.srv.broadcast(wsID, &Message{Type: TypePaneRenamed, PaneID: paneID, Name: title})
 }
 
 func (c *conn) defaultPaneTitle(wsID string) string {
