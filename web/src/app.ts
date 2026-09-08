@@ -249,6 +249,7 @@ function ask(title: string, description: string, value?: string): Promise<string
   if(dialog.open) return Promise.resolve(null);
   el('dialog-title').textContent=title;el('dialog-description').textContent=description;field.hidden=value===undefined;field.value=value||'';
   el('dialog-ok').textContent=value===undefined?'Close':'Save';dialog.returnValue='';dialog.showModal();
+  field.onkeydown = value===undefined ? null : event => { if(event.key==='Enter'){ event.preventDefault(); dialog.close('ok'); } };
   if(value!==undefined){field.focus();field.select();}
   return new Promise(resolve=>dialog.addEventListener('close',()=>resolve(dialog.returnValue==='ok'?field.value:null),{once:true}));
 }
