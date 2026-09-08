@@ -217,11 +217,9 @@ func (s *Server) attachConn(c *conn, wsID string, cid uint64, breakpoint string)
 			continue
 		}
 		info := p.Info()
-		if info.Title == "" {
-			if title := paneDirectoryName(p); title != "" {
-				p.SetTitle(title)
-				info = p.Info()
-			}
+		if title := paneDirectoryName(p); title != "" && (info.Title == "" || info.Title == legacyHomePaneTitle()) {
+			p.SetTitle(title)
+			info = p.Info()
 		}
 		// A "cli" conn is a one-shot query client (term-relay read-screen and
 		// friends). It must never trigger a full replay flood just to answer a
@@ -328,12 +326,12 @@ func (s *Server) handlePaneExit(wsID string, paneID int, exitCode int, runtimeMs
 // is attached to ("" when not attached); it is touched only by this conn's own
 // read goroutine, so it needs no lock.
 type conn struct {
-	srv      *Server
-	nc       net.Conn
-	sub      *subscriber
-	attached string
+	srv           *Server
+	nc            net.Conn
+	sub           *subscriber
+	attached      string
 	focusedPaneID int
-	kind     string // ClientKindInteractive | ClientKindAgent | ClientKindCLI; set in attach()
+	kind          string // ClientKindInteractive | ClientKindAgent | ClientKindCLI; set in attach()
 
 	// previewOn is this connection's sidebar-preview opt-in. Unlike attached
 	// it is guarded by Server.mu, because the preview ticker goroutine reads
@@ -749,6 +747,14 @@ func paneDirectoryName(p *Pane) string {
 		return ""
 	}
 	return name
+}
+
+func legacyHomePaneTitle() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Base(filepath.Clean(home))
 }
 
 // closePane kills the pane identified by msg.PaneID in the connection's
