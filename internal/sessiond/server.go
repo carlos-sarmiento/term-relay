@@ -217,6 +217,12 @@ func (s *Server) attachConn(c *conn, wsID string, cid uint64, breakpoint string)
 			continue
 		}
 		info := p.Info()
+		if info.Title == "" {
+			if title := paneDirectoryName(p); title != "" {
+				p.SetTitle(title)
+				info = p.Info()
+			}
+		}
 		// A "cli" conn is a one-shot query client (term-relay read-screen and
 		// friends). It must never trigger a full replay flood just to answer a
 		// single request, so skip both the Replay() render and the pane-data
@@ -716,17 +722,29 @@ func (c *conn) defaultPaneTitle(wsID string) string {
 		}
 	}
 	if source != nil {
-		if cwd, _, ok := foregroundCwdArgv(source.activitySnapshot().pid); ok && cwd != "" {
-			name := filepath.Base(filepath.Clean(cwd))
-			if name != "." {
-				return name
-			}
+		if name := paneDirectoryName(source); name != "" {
+			return name
 		}
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		return filepath.Base(filepath.Clean(home))
 	}
 	return ""
+}
+
+func paneDirectoryName(p *Pane) string {
+	if p == nil {
+		return ""
+	}
+	cwd, _, ok := foregroundCwdArgv(p.activitySnapshot().pid)
+	if !ok || cwd == "" {
+		return ""
+	}
+	name := filepath.Base(filepath.Clean(cwd))
+	if name == "." {
+		return ""
+	}
+	return name
 }
 
 // closePane kills the pane identified by msg.PaneID in the connection's
