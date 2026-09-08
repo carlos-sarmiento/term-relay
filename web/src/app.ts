@@ -295,6 +295,17 @@ window.addEventListener('resize',()=>{for(const id of ownSize) fitPane(id,false)
 window.addEventListener('focus',()=>{if(active&&online()&&wsAttached)fitPane(active,true);});
 window.addEventListener('keydown', event => {
   if (!event.metaKey) return;
+  const terminal = panes.get(active)?.term;
+  if (event.code === 'KeyC' && terminal?.hasSelection()) {
+    event.preventDefault(); event.stopImmediatePropagation();
+    void navigator.clipboard.writeText(terminal.getSelection()).catch(error => notice(`Could not copy terminal selection: ${String(error.message ?? error)}`));
+    return;
+  }
+  if (event.code === 'KeyV') {
+    event.preventDefault(); event.stopImmediatePropagation();
+    void navigator.clipboard.readText().then(text => { if (text && active) input(active, encoder.encode(text)); }).catch(error => notice(`Could not paste into terminal: ${String(error.message ?? error)}`));
+    return;
+  }
   if (event.code === 'KeyR' && event.shiftKey) {
     event.preventDefault(); event.stopImmediatePropagation();
     void navigator.serviceWorker?.getRegistrations().then(registrations => Promise.all(registrations.map(registration => registration.unregister()))).finally(() => location.reload());
