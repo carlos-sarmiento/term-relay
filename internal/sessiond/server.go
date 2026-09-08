@@ -740,7 +740,11 @@ func paneDirectoryName(p *Pane) string {
 	if !ok || cwd == "" {
 		return ""
 	}
-	name := filepath.Base(filepath.Clean(cwd))
+	cwd = filepath.Clean(cwd)
+	if home, err := os.UserHomeDir(); err == nil && cwd == filepath.Clean(home) {
+		return "~"
+	}
+	name := filepath.Base(cwd)
 	if name == "." {
 		return ""
 	}
