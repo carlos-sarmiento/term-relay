@@ -117,7 +117,7 @@ function receive(m: Message) {
       if (m.workspaceId && m.workspaceId !== attached) break;
       if (m.paneId !== undefined) removePane(m.paneId); renderPanes(); break;
     case 'pane-renamed': {
-      const p = panes.get(m.paneId!); if (p) { p.info.title = m.name; p.root.setAttribute('aria-label',paneName(p.info)); renderTabs(); } break;
+      const p = panes.get(m.paneId!); if (p) { p.info.title = m.name; p.root.setAttribute('aria-label',paneName(p.info)); p.root.querySelector<HTMLElement>('.pane-label')!.textContent = paneName(p.info); renderTabs(); } break;
     }
     case 'pane-resized': {
       const p = panes.get(m.paneId!); if (p && m.cols && m.rows) { ownSize.delete(m.paneId!); p.term.resize(m.cols, m.rows); } break;
@@ -191,6 +191,7 @@ function renderPanes() {
   if (!panes.has(maximized)) maximized = 0;
   const single = mobile.matches || layout === 'tabs' || maximized !== 0;
   el('panes').classList.toggle('single-pane', single);
+  el('panes').classList.toggle('split-layout', !single && (layout === 'columns' || layout === 'grid'));
   const count = panes.size, columns = layout === 'columns' ? count : Math.ceil(Math.sqrt(count));
   el('panes').style.gridTemplateColumns = `repeat(${single ? 1 : Math.max(1, columns)},minmax(0,1fr))`;
   el('panes').style.gridTemplateRows = single ? '1fr' : `repeat(${Math.max(1,Math.ceil(count / Math.max(1,columns)))},minmax(120px,1fr))`;
@@ -219,7 +220,8 @@ function addPane(info: PaneInfo) {
   if (panes.has(info.paneId)) return;
   const root = document.createElement('section'); root.className='pane'; root.id=`pane-${info.paneId}`;
   root.setAttribute('aria-label',paneName(info));
-  const host=document.createElement('div'); host.className='terminal-host'; root.append(host); el('panes').append(root);
+  const label=document.createElement('span'); label.className='pane-label'; label.textContent=paneName(info); label.title=paneName(info);
+  const host=document.createElement('div'); host.className='terminal-host'; root.append(label,host); el('panes').append(root);
   const term = new Terminal({cols:info.cols||80,rows:info.rows||24,fontSize:appearance.size,fontFamily:fontFamily(appearance.font),cursorBlink:false,scrollback:5000,allowProposedApi:false,theme:themes[appearance.theme]});
   const fit = new FitAddon(); term.loadAddon(fit);
   // The server emulator alone answers terminal queries. Browser replies would

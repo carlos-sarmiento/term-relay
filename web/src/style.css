@@ -36,9 +36,11 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 .new-tab{font-size:20px;line-height:1;padding:2px 9px;flex-shrink:0}
 #tab-context-menu{position:fixed;z-index:10;display:flex;flex-direction:column;min-width:150px;padding:4px;border:1px solid var(--border);border-radius:5px;background:var(--dialog);box-shadow:0 8px 24px #0006}#tab-context-menu button{width:100%;text-align:left;padding:7px 9px}
 #panes{display:grid;gap:0;padding:0;flex:1;min-height:0;min-width:0;overflow:auto;grid-auto-rows:minmax(120px,1fr)}
-.pane{background:var(--bg);min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden;outline:1px solid var(--border);outline-offset:-1px}
+.pane{position:relative;background:var(--bg);min-width:0;min-height:0;display:flex;flex-direction:column;overflow:hidden;outline:1px solid var(--border);outline-offset:-1px}
 .pane.active{outline-color:var(--accent)}
 .single-pane .pane.active{outline-color:var(--border)}
+.pane-label{display:none;position:absolute;z-index:1;top:5px;right:7px;max-width:calc(100% - 14px);padding:2px 6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;pointer-events:none;border:1px solid color-mix(in srgb,var(--fg) 22%,transparent);background:color-mix(in srgb,var(--bg) 90%,var(--fg));color:var(--fg);font-size:11px;line-height:15px;opacity:.82}
+.split-layout .pane-label{display:block}
 .terminal-host{padding:8px;overflow:auto;flex:1;min-height:0;min-width:0}
 .xterm{height:100%}
 .xterm .xterm-viewport{scrollbar-width:thin}
