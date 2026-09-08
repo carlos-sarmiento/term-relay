@@ -217,8 +217,8 @@ func (s *Server) attachConn(c *conn, wsID string, cid uint64, breakpoint string)
 			continue
 		}
 		info := p.Info()
-		if title := paneDirectoryName(p); title != "" && (info.Title == "" || info.Title == legacyHomePaneTitle()) {
-			p.SetTitle(title)
+		if title := paneDirectoryName(p); title != "" && !p.TitleExplicit() {
+			p.SetDefaultTitle(title)
 			info = p.Info()
 		}
 		// A "cli" conn is a one-shot query client (term-relay read-screen and
@@ -687,7 +687,11 @@ func (c *conn) createPane(msg Message) {
 		title = c.defaultPaneTitle(wsID)
 	}
 	if title != "" {
-		p.SetTitle(title)
+		if msg.Title != "" {
+			p.SetTitle(title)
+		} else {
+			p.SetDefaultTitle(title)
+		}
 	}
 	c.srv.reg.PutPane(wsID, p)
 	c.reply(&Message{Type: TypePaneCreated, CID: msg.CID, PaneID: localID})
@@ -747,14 +751,6 @@ func paneDirectoryName(p *Pane) string {
 		return ""
 	}
 	return name
-}
-
-func legacyHomePaneTitle() string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Base(filepath.Clean(home))
 }
 
 // closePane kills the pane identified by msg.PaneID in the connection's

@@ -20,10 +20,11 @@ type recoveryWorkspace struct {
 	Panes   []recoveryPane    `json:"panes"`
 }
 type recoveryPane struct {
-	Title string `json:"title"`
-	Cwd   string `json:"cwd"`
-	Cols  int    `json:"cols"`
-	Rows  int    `json:"rows"`
+	Title         string `json:"title,omitempty"`
+	TitleExplicit bool   `json:"titleExplicit,omitempty"`
+	Cwd           string `json:"cwd"`
+	Cols          int    `json:"cols"`
+	Rows          int    `json:"rows"`
 }
 
 func (s *Server) Save(path string) error {
@@ -38,7 +39,12 @@ func (s *Server) Save(path string) error {
 		for _, p := range ws.Panes {
 			info := p.Info()
 			cwd, _, _ := foregroundCwdArgv(p.activitySnapshot().pid)
-			w.Panes = append(w.Panes, recoveryPane{Title: info.Title, Cwd: cwd, Cols: info.Cols, Rows: info.Rows})
+			name := ""
+			explicit := p.TitleExplicit()
+			if explicit {
+				name = info.Title
+			}
+			w.Panes = append(w.Panes, recoveryPane{Title: name, TitleExplicit: explicit, Cwd: cwd, Cols: info.Cols, Rows: info.Rows})
 		}
 		state.Workspaces = append(state.Workspaces, w)
 	}
@@ -141,7 +147,11 @@ func (s *Server) restoreShells() error {
 				s.ClosePanes()
 				return fmt.Errorf("restore shell: %w", err)
 			}
-			p.SetTitle(saved.Title)
+			if saved.TitleExplicit || (saved.Title != "" && saved.Title != filepath.Base(filepath.Clean(saved.Cwd)) && saved.Title != "~") {
+				p.SetTitle(saved.Title)
+			} else {
+				p.SetDefaultTitle(paneDirectoryName(p))
+			}
 			s.reg.PutPane(id, p)
 			close(ready)
 		}

@@ -19,8 +19,9 @@ import (
 // PaneBuffer (scrollback) and an optional onData callback, accepts input,
 // resizes the PTY, and fires onExit exactly once when the process exits.
 type Pane struct {
-	LocalID int
-	Title   string // settable; OSC 0/2 title capture is a later phase
+	LocalID       int
+	Title         string // settable; OSC 0/2 title capture is a later phase
+	titleExplicit bool
 
 	// targetGeneration is assigned by Registry.PutPane and changes whenever a
 	// pane registry identity is replaced. It is read only while Registry.mu is
@@ -500,6 +501,20 @@ func (p *Pane) SetTitle(name string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.Title = name
+	p.titleExplicit = true
+}
+
+func (p *Pane) SetDefaultTitle(name string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.Title = name
+	p.titleExplicit = false
+}
+
+func (p *Pane) TitleExplicit() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.titleExplicit
 }
 
 // Info returns a frozen snapshot of this pane's identity and dimensions.
