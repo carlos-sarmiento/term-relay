@@ -6,7 +6,8 @@ shared; each browser chooses which workspace and terminal to view.
 
 Term Relay is an MIT-licensed fork of muxterm, starting at
 `50cc66fecff745bcc8a5834e9c32f3f8b76e9f8a`. The upstream history and copyright
-notice are preserved. No Git remote is configured until you supply one.
+notice are preserved. The fork lives at
+[carlos-sarmiento/term-relay](https://github.com/carlos-sarmiento/term-relay).
 
 ## What remains
 
@@ -45,6 +46,21 @@ The browser test starts an isolated daemon and a temporary authenticated test
 proxy, opens two browser contexts, and exercises typing, replay, reconnection,
 layouts, renaming, workspace changes and a narrow viewport. It does not use a real
 identity provider.
+
+## Versioning and releases
+
+[VERSION](VERSION) is the single source of truth for binary releases. It uses
+`YYYY.MM.DD` (zero-padded), with `.1`, `.2`, etc. for additional releases on the
+same day. For example: `2026.09.08`, `2026.09.08.1`, then `2026.09.09`.
+Commit an explicit version bump with the release changes; CI never derives a
+version from its clock. `term-relay version` reports the built-in version.
+The private frontend package's npm version is not a release version.
+
+Tags and release names use `vYYYY.MM.DD[.N]`. These are standalone
+application releases, not Go module versions; install a binary archive or
+build a checkout instead of using `go install ...@version`.
+`make release` builds Linux amd64/arm64 archives plus `SHA256SUMS` in
+`dist/` locally.
 
 ## Run behind Traefik and forward auth
 
@@ -90,5 +106,5 @@ The frontend is intentionally small and has been rebuilt around the retained
 daemon protocol. Upstream drag-and-drop docking, themes, PWA/offline caching,
 mobile native apps and service installers are outside this fork's scope.
 
-Treat upstream changes as individually reviewed patches. A future Git remote
-can be added with `git remote add origin <your-url>`; nothing has been pushed.
+Treat upstream changes as individually reviewed patches. The fork's remote
+is `https://github.com/carlos-sarmiento/term-relay.git`.

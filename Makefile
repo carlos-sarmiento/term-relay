@@ -1,7 +1,9 @@
-.PHONY: build web test e2e check
+.PHONY: build web test e2e check release
+
+VERSION := $(shell cat VERSION)
 
 build: web
-	go build -trimpath -o bin/term-relay ./cmd/term-relay
+	go build -trimpath -ldflags '-X main.version=$(VERSION)' -o bin/term-relay ./cmd/term-relay
 
 web:
 	cd web && npm ci --ignore-scripts --no-fund && npm run build
@@ -16,3 +18,6 @@ e2e: build
 check: build
 	go vet ./...
 	go test -race ./...
+
+release: web
+	bash scripts/package-release.sh
