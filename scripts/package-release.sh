@@ -12,8 +12,9 @@ for arch in amd64 arm64; do
         -o "$stage/term-relay" ./cmd/term-relay
     cp LICENSE README.md VERSION "$stage/"
     cp -R deployment "$stage/"
+    cp -R web/public/assets/licenses "$stage/"
     tar -czf "dist/term-relay_${version}_linux_${arch}.tar.gz" -C "$stage" \
-        term-relay LICENSE README.md VERSION deployment
+        term-relay LICENSE README.md VERSION deployment licenses
 done
 cd dist
 sha256sum "term-relay_${version}_linux_amd64.tar.gz" \

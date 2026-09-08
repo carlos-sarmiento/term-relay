@@ -3,35 +3,51 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="color-scheme" content="dark">
+  <meta name="color-scheme" content="dark light">
   <title>Term Relay</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 </head>
 <body>
-  <header>
-    <a class="brand" href="/" aria-label="Term Relay home"><span aria-hidden="true">›_</span> Term Relay</a>
-    <span id="connection" role="status">Connecting…</span>
-    <button id="reconnect" hidden>Reconnect</button>
-    <button id="sign-in" hidden>Sign in again</button>
-    <button id="disconnect" title="Disconnect this browser; terminals keep running">Disconnect</button>
-  </header>
-  <nav aria-label="Workspaces">
+  <nav class="workspace-bar" aria-label="Workspaces">
     <div id="workspaces"></div>
     <button id="new-workspace" title="Create workspace">+ Workspace</button>
+    <label class="sr-only" for="layout">Terminal layout</label>
+    <select id="layout" title="Terminal layout"><option value="tabs">Tabs</option><option value="columns">Side by side</option><option value="grid">Grid</option></select>
+    <span id="connection" role="status">Connecting…</span>
+    <button id="reconnect" hidden>Reconnect</button>
+    <button id="sign-in" hidden>Sign in</button>
+    <button id="appearance-open" class="icon-button" title="Appearance" aria-label="Appearance">⚙</button>
   </nav>
-  <div class="toolbar">
-    <strong id="workspace-name">Terminals</strong>
-    <button id="new-pane">+ Terminal</button>
-    <button id="rename-workspace">Rename</button>
-    <button id="close-workspace">Close workspace</button>
-    <label class="layout-label">Layout <select id="layout"><option value="tabs">Tabs</option><option value="columns">Side by side</option><option value="grid">Grid</option></select></label>
+  <div class="terminal-bar" aria-label="Terminal controls">
+    <div id="pane-tabs" role="tablist" aria-label="Terminals"></div>
+    <div class="terminal-actions">
+      <button id="new-pane">+ Terminal</button>
+      <button id="rename-pane" title="Rename the selected terminal">Rename</button>
+      <button id="expand-pane" title="Expand or restore the selected terminal" aria-label="Expand or restore terminal">↗</button>
+    </div>
   </div>
-  <div id="pane-tabs" role="tablist" aria-label="Terminals"></div>
   <main id="panes" aria-label="Terminal panes"></main>
-  <div id="empty" hidden><span class="empty-icon" aria-hidden="true">›_</span><h1>A terminal, wherever you are.</h1><p>Open a shell here, then pick it up from any browser.</p><button id="first-pane">Open terminal</button></div>
-  <footer><span id="hint">Sessions stay on the host.</span><span>Term Relay</span></footer>
+  <div id="empty" hidden><h1>A terminal, wherever you are.</h1><p>Open a shell here, then pick it up from any browser.</p><button id="first-pane">Open terminal</button></div>
   <div id="message" role="alert" hidden></div>
   <dialog id="dialog"><form method="dialog"><h2 id="dialog-title"></h2><p id="dialog-description"></p><input id="dialog-input" maxlength="200" aria-label="Name"><div class="dialog-actions"><button value="cancel">Cancel</button><button id="dialog-ok" value="ok">Save</button></div></form></dialog>
+  <dialog id="appearance-dialog" aria-labelledby="appearance-title">
+    <form id="appearance-form">
+      <h2 id="appearance-title">Appearance</h2>
+      <p>Saved in this browser. Applies to all your terminals without restarting them.</p>
+      <label for="appearance-theme">Theme</label>
+      <select id="appearance-theme"><option value="kitty-dark">Kitty dark</option><option value="ayu-light">Ayu light</option></select>
+      <label for="appearance-font">Terminal font</label>
+      <input id="appearance-font" list="font-families" maxlength="100" required autocomplete="off" spellcheck="false" aria-describedby="font-help">
+      <datalist id="font-families"><option value="Hack Nerd Font Mono"></option><option value="monospace"></option><option value="JetBrains Mono"></option><option value="Noto Sans Mono"></option><option value="DejaVu Sans Mono"></option></datalist>
+      <small id="font-help">Hack Nerd Font Mono is included, with icons. Other families must be installed on this computer; missing glyphs fall back to Hack. Use “monospace” for the browser default.</small>
+      <small><a href="/assets/licenses/hack.txt" target="_blank" rel="noopener">Hack license</a> · <a href="/assets/licenses/nerd-fonts.txt" target="_blank" rel="noopener">Nerd Fonts license</a> · <a href="/assets/licenses/ayu.txt" target="_blank" rel="noopener">Ayu license</a></small>
+      <label for="appearance-size">Font size (px)</label>
+      <input id="appearance-size" type="number" min="8" max="32" step="1" required>
+      <div id="appearance-preview" aria-label="Font preview">~/src ❯ git status
+ main   src   terminal</div>
+      <div class="dialog-actions"><button id="appearance-reset" type="button">Reset</button><button id="appearance-cancel" type="button">Cancel</button><button id="appearance-save" type="submit">Save</button></div>
+    </form>
+  </dialog>
   <script type="module" src="/src/app.ts"></script>
 </body>
 </html>

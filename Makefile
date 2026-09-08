@@ -16,6 +16,7 @@ e2e: build
 	cd web && npm run test:e2e
 
 check: build
+	cd web && npm run test:appearance
 	go vet ./...
 	go test -race ./...
 

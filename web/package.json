@@ -6,7 +6,8 @@
   "scripts": {
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "test:e2e": "node e2e/terminals.mjs"
+    "test:e2e": "node e2e/terminals.mjs",
+    "test:appearance": "node --experimental-strip-types --test e2e/appearance.test.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "0.11.0",

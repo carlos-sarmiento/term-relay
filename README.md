@@ -47,6 +47,28 @@ proxy, opens two browser contexts, and exercises typing, replay, reconnection,
 layouts, renaming, workspace changes and a narrow viewport. It does not use a real
 identity provider.
 
+## Compact controls and appearance
+
+The workspace row holds workspace tabs, rename/close actions at the selected
+tab's edge, **+ Workspace**, layout, connection status, and **Appearance** (⚙).
+The next row combines terminal tabs (with close buttons), **+ Terminal**,
+**Rename**, and expand/restore. There are no separate page/pane headers,
+footer, outer terminal gutters, or Disconnect button. The terminal text keeps
+its inner padding. Close the browser tab to detach without stopping a shell.
+
+Appearance settings change the font family, size (8–32 px), and theme for every
+terminal in that browser. Settings persist through refresh/reconnection and
+apply to new terminals, but do not force another computer to use the same
+font size. **Hack Nerd Font Mono** is bundled, including its icon glyphs and
+four real regular/bold/italic faces. Custom families must be installed on the
+browser's computer; unavailable characters fall back to Hack. Fonts load from
+Term Relay itself, never from a third-party font server.
+
+**Kitty dark** uses Kitty dark colors and complete ANSI palette.
+**Ayu light** uses the Ayu light palette for both the application and terminal.
+Changing appearance never restarts terminal processes. Font changes refit the
+active terminal using the same shared-sizing rules as typing or focusing it.
+
 ## Versioning and releases
 
 [VERSION](VERSION) is the single source of truth for binary releases. It uses
@@ -95,7 +117,7 @@ WebSockets require the exact configured Origin and are renewed every 15 minutes
 by default, causing a new Traefik forward-auth check without restarting shells.
 Revocation depends on the forward-auth service's session policy; removing an IdP
 session is not guaranteed to immediately close an already accepted WebSocket.
-The **Disconnect** button detaches this browser; it does not log out of the identity provider.
+Closing the browser tab detaches it; it does not log out of the identity provider.
 
 Browser terminal output cannot read or write the clipboard. Normal browser
 selection/copy/paste remains available. Terminal names render as text.
@@ -103,7 +125,7 @@ selection/copy/paste remains available. Terminal names render as text.
 ## Scope and maintenance
 
 The frontend is intentionally small and has been rebuilt around the retained
-daemon protocol. Upstream drag-and-drop docking, themes, PWA/offline caching,
+daemon protocol. Upstream drag-and-drop docking, PWA/offline caching,
 mobile native apps and service installers are outside this fork's scope.
 
 Treat upstream changes as individually reviewed patches. The fork's remote

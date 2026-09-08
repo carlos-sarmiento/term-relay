@@ -1,0 +1,50 @@
+import type { ITheme } from '@xterm/xterm';
+
+export interface Appearance { font: string; size: number; theme: 'kitty-dark' | 'ayu-light' }
+export const appearanceKey = 'term-relay.appearance';
+export const defaults: Appearance = {font:'Hack Nerd Font Mono',size:14,theme:'kitty-dark'};
+export function validFont(value: unknown): value is string {
+  // A family name, never CSS, a URL, or a comma-separated declaration.
+  return typeof value === 'string' && /^[\p{L}\p{N} _.-]{1,100}$/u.test(value) && value.trim().length > 0;
+}
+export function parseAppearance(value: unknown): Appearance {
+  const saved = value && typeof value === 'object' ? value as Partial<Appearance> : {};
+  return {
+    font:validFont(saved.font) ? saved.font.trim() : defaults.font,
+    size:typeof saved.size === 'number' && Number.isInteger(saved.size) && saved.size >= 8 && saved.size <= 32 ? saved.size : defaults.size,
+    theme:saved.theme === 'ayu-light' ? 'ayu-light' : defaults.theme,
+  };
+}
+export function readAppearance(): Appearance {
+  try { return parseAppearance(JSON.parse(localStorage.getItem(appearanceKey) || 'null')); }
+  catch { return {...defaults}; }
+}
+export function fontFamily(font: string): string {
+  return font === 'monospace' ? 'monospace' : `${JSON.stringify(font)}, "Hack Nerd Font Mono", monospace`;
+}
+export async function loadFonts(font: string) {
+  // Load all four real faces before xterm measures its character grid.
+  await Promise.allSettled(['400','700','italic 400','italic 700'].map(style =>
+    document.fonts.load(`${style} 14px "Hack Nerd Font Mono"`)));
+  if (font !== defaults.font) await document.fonts.load(`14px ${fontFamily(font)}`).catch(() => {});
+}
+export const themes: Record<Appearance['theme'], ITheme> = {
+  // A Kitty dark theme, including its complete ANSI palette.
+  'kitty-dark': {
+    background:'#101418',foreground:'#e0e2e8',cursor:'#e0e2e8',cursorAccent:'#c2c7cf',
+    selectionBackground:'#b9c8da',selectionForeground:'#243240',
+    black:'#101418',red:'#d75a59',green:'#8ed88c',yellow:'#e0d99d',
+    blue:'#4087bc',magenta:'#839fbc',cyan:'#9dcbfb',white:'#abb2bf',
+    brightBlack:'#5c6370',brightRed:'#e57e7e',brightGreen:'#a2e5a0',brightYellow:'#efe9b3',
+    brightBlue:'#a7d9ff',brightMagenta:'#3d8197',brightCyan:'#5c7ba3',brightWhite:'#ffffff',
+  },
+  // Ayu Light: warm white surfaces, orange accent, and syntax colors.
+  'ayu-light': {
+    background:'#fafafa',foreground:'#5c6166',cursor:'#ff9940',cursorAccent:'#fafafa',
+    selectionBackground:'#d1e4f4',selectionForeground:'#242936',
+    black:'#575f66',red:'#f07171',green:'#86b300',yellow:'#f2ae49',
+    blue:'#399ee6',magenta:'#a37acc',cyan:'#4cbf99',white:'#8a9199',
+    brightBlack:'#abb0b6',brightRed:'#f51818',brightGreen:'#86b300',brightYellow:'#fa8d3e',
+    brightBlue:'#55b4d4',brightMagenta:'#a37acc',brightCyan:'#4cbf99',brightWhite:'#ffffff',
+  },
+};
