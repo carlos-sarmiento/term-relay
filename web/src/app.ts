@@ -224,6 +224,13 @@ function addPane(info: PaneInfo) {
   const host=document.createElement('div'); host.className='terminal-host'; root.append(label,host); el('panes').append(root);
   const term = new Terminal({cols:info.cols||80,rows:info.rows||24,fontSize:appearance.size,fontFamily:fontFamily(appearance.font),cursorBlink:false,scrollback:5000,allowProposedApi:false,theme:themes[appearance.theme]});
   const fit = new FitAddon(); term.loadAddon(fit);
+  term.attachCustomKeyEventHandler(event => {
+    if (event.type === 'keydown' && event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      input(info.paneId, encoder.encode('\x1b[13;2u'));
+      return false;
+    }
+    return true;
+  });
   // The server emulator alone answers terminal queries. Browser replies would
   // duplicate them, potentially becoming stray shell input after a TUI exits.
   for (const prefix of ['', '>', '=']) term.parser.registerCsiHandler({prefix,final:'c'},()=>true);
