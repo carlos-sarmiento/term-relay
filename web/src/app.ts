@@ -294,11 +294,12 @@ mobile.addEventListener('change',renderPanes);
 window.addEventListener('resize',()=>{for(const id of ownSize) fitPane(id,false);});
 window.addEventListener('focus',()=>{if(active&&online()&&wsAttached)fitPane(active,true);});
 window.addEventListener('keydown', event => {
-  if (!event.metaKey) return;
+  const ctrlCopy = event.ctrlKey && event.shiftKey && event.code === 'KeyC';
+  if (!event.metaKey && !ctrlCopy) return;
   const terminal = panes.get(active)?.term;
-  if (event.code === 'KeyC' && terminal?.hasSelection()) {
+  if (event.code === 'KeyC' && (terminal?.hasSelection() || ctrlCopy)) {
     event.preventDefault(); event.stopImmediatePropagation();
-    void navigator.clipboard.writeText(terminal.getSelection()).catch(error => notice(`Could not copy terminal selection: ${String(error.message ?? error)}`));
+    if (terminal?.hasSelection()) void navigator.clipboard.writeText(terminal.getSelection()).catch(error => notice(`Could not copy terminal selection: ${String(error.message ?? error)}`));
     return;
   }
   if (event.code === 'KeyV') {
