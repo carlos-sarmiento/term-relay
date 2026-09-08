@@ -1,5 +1,10 @@
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
+import { ImageAddon } from '@xterm/addon-image';
+import { SearchAddon } from '@xterm/addon-search';
+import { Unicode11Addon } from '@xterm/addon-unicode11';
+import { WebglAddon } from '@xterm/addon-webgl';
+import { WebLinksAddon } from '@xterm/addon-web-links';
 import { appearanceKey, defaults, fontFamily, loadFonts, parseAppearance, readAppearance, themes, validFont, type Appearance } from './appearance';
 import './style.css';
 
@@ -10,7 +15,7 @@ interface Message extends Partial<PaneInfo> {
   panes?: PaneInfo[]; layout?: string; theme?: Appearance['theme']; error?: string; targetKind?: string; ticket?: string;
   closeStatus?: string; busyCount?: number; unknownCount?: number;
 }
-interface Pane { info: PaneInfo; root: HTMLElement; host: HTMLElement; term: Terminal; fit: FitAddon; replay: number; pending: number; observer: ResizeObserver }
+interface Pane { info: PaneInfo; root: HTMLElement; host: HTMLElement; term: Terminal; fit: FitAddon; search: SearchAddon; replay: number; pending: number; observer: ResizeObserver }
 interface LocalFontData { family: string; fullName: string; style: string }
 declare global { interface Window { queryLocalFonts?: () => Promise<LocalFontData[]> } }
 const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -216,6 +221,27 @@ function input(id: number, data: Uint8Array) {
   if (!ownSize.has(id)) fitPane(id,true);
   for (let offset=0;offset<data.length;offset+=16000) { const chunk=data.subarray(offset,offset+16000); const frame=new Uint8Array(chunk.length+4); new DataView(frame.buffer).setUint32(0,id,true); frame.set(chunk,4); socket!.send(frame); }
 }
+function base64(data: Uint8Array) {
+  let binary = '';
+  for (let offset=0; offset<data.length; offset+=0x8000) binary += String.fromCharCode(...data.subarray(offset, offset+0x8000));
+  return btoa(binary);
+}
+async function pasteClipboard() {
+  if (!active) return;
+  if (navigator.clipboard.read) {
+    const items = await navigator.clipboard.read();
+    for (const item of items) {
+      const type = item.types.find(value => value.startsWith('image/'));
+      if (!type) continue;
+      const bytes = new Uint8Array(await (await item.getType(type)).arrayBuffer());
+      const encoded = base64(bytes);
+      input(active, encoder.encode(`\x1b]1337;File=inline=1;preserveAspectRatio=1;size=${bytes.length}:${encoded}\x07`));
+      return;
+    }
+  }
+  const text = await navigator.clipboard.readText();
+  if (text) input(active, encoder.encode(text));
+}
 function addPane(info: PaneInfo) {
   if (panes.has(info.paneId)) return;
   const root = document.createElement('section'); root.className='pane'; root.id=`pane-${info.paneId}`;
@@ -224,6 +250,11 @@ function addPane(info: PaneInfo) {
   const host=document.createElement('div'); host.className='terminal-host'; root.append(label,host); el('panes').append(root);
   const term = new Terminal({cols:info.cols||80,rows:info.rows||24,fontSize:appearance.size,fontFamily:fontFamily(appearance.font),cursorBlink:false,scrollback:5000,allowProposedApi:false,theme:themes[appearance.theme]});
   const fit = new FitAddon(); term.loadAddon(fit);
+  const unicode = new Unicode11Addon(); term.loadAddon(unicode);
+  const search = new SearchAddon(); term.loadAddon(search);
+  term.loadAddon(new WebLinksAddon((event, uri) => { if (event.button === 0) window.open(uri, '_blank', 'noopener,noreferrer'); }));
+  term.loadAddon(new ImageAddon({pixelLimit:16_777_216,storageLimit:64}));
+  try { term.loadAddon(new WebglAddon()); } catch { /* Canvas rendering remains available without WebGL. */ }
   term.attachCustomKeyEventHandler(event => {
     if (event.type === 'keydown' && event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
       input(info.paneId, encoder.encode('\x1b[13;2u'));
@@ -243,7 +274,7 @@ function addPane(info: PaneInfo) {
   term.parser.registerDcsHandler({intermediates:'$',final:'q'},()=>true);
   term.parser.registerDcsHandler({intermediates:'+',final:'q'},()=>true);
   term.open(host);
-  const p: Pane={info,root,host,term,fit,replay:info.totalSeq||0,pending:0,observer:new ResizeObserver(()=>{if(ownSize.has(info.paneId)) fitPane(info.paneId,false);})};
+  const p: Pane={info,root,host,term,fit,search,replay:info.totalSeq||0,pending:0,observer:new ResizeObserver(()=>{if(ownSize.has(info.paneId)) fitPane(info.paneId,false);})};
   panes.set(info.paneId,p); p.observer.observe(host);
   host.addEventListener('pointerdown',()=>activate(info.paneId,false));
   term.onData(data=>{if(p.replay===0) input(info.paneId,encoder.encode(data));});
@@ -311,7 +342,12 @@ window.addEventListener('keydown', event => {
   }
   if (event.code === 'KeyV') {
     event.preventDefault(); event.stopImmediatePropagation();
-    void navigator.clipboard.readText().then(text => { if (text && active) input(active, encoder.encode(text)); }).catch(error => notice(`Could not paste into terminal: ${String(error.message ?? error)}`));
+    void pasteClipboard().catch(error => notice(`Could not paste into terminal: ${String(error.message ?? error)}`));
+    return;
+  }
+  if (event.code === 'KeyF') {
+    event.preventDefault(); event.stopImmediatePropagation();
+    void (async () => { const query=await ask('Search terminal','Find text in the active terminal.'); if (query) panes.get(active)?.search.findNext(query); })().catch(error => notice(String(error.message ?? error)));
     return;
   }
   if (event.code === 'KeyR' && event.shiftKey) {
