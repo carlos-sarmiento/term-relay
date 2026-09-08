@@ -5,7 +5,8 @@
 @font-face{font-family:'Hack Nerd Font Mono';src:url('./fonts/HackNerdFontMono-BoldItalic.woff2') format('woff2');font-weight:700;font-style:italic;font-display:swap}
 
 :root{font-family:ui-sans-serif,system-ui,sans-serif;font-size:12px;color-scheme:dark;--bg:#101418;--surface:#171d23;--hover:#243240;--border:#303d49;--fg:#e0e2e8;--muted:#a0acb9;--accent:#9dcbfb;--selected:#124a73;--selected-fg:#cfe5ff;--danger:#e57e7e;--dialog:#19212a}
-:root[data-theme=ayu-light]{color-scheme:light;--bg:#fafafa;--surface:#f3f4f5;--hover:#e8e9eb;--border:#d9dde1;--fg:#5c6166;--muted:#747c85;--accent:#b96000;--selected:#fff0d9;--selected-fg:#754500;--danger:#c33c32;--dialog:#fff}
+/* Ayu VS Code Light: terminal/panel surfaces, toolbar hover, tabs, and focus border. */
+:root[data-theme=ayu-light]{color-scheme:light;--bg:#f8f9fa;--surface:#f8f9fa;--hover:#6b7d8f24;--border:#6b7d8f1f;--fg:#5c6166;--muted:#828e9f;--accent:#f29718;--selected:#fcfcfc;--selected-fg:#5c6166;--danger:#e65050;--dialog:#fafafa}
 *{box-sizing:border-box}
 body{margin:0;height:100dvh;display:flex;flex-direction:column;overflow:hidden;background:var(--bg);color:var(--fg)}
 [hidden]{display:none!important}
@@ -20,6 +21,7 @@ button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid 
 #workspaces,#pane-tabs{display:flex;gap:2px;flex:1;min-width:0;overflow-x:auto;scrollbar-width:thin;align-items:center}
 .workspace-tab,.terminal-tab{display:flex;align-items:center;flex-shrink:0;border-radius:3px;max-width:240px;min-width:0}
 .workspace-tab:has([aria-current=true]),.terminal-tab:has([aria-selected=true]){background:var(--selected);color:var(--selected-fg)}
+:root[data-theme=ayu-light] :is(.workspace-tab:has([aria-current=true]),.terminal-tab:has([aria-selected=true])){box-shadow:inset 0 2px var(--accent)}
 .workspace-select,.terminal-select{overflow:hidden;text-overflow:ellipsis;min-width:0;text-align:left}
 .workspace-actions{display:flex}
 .icon-button{padding:2px 5px;min-width:26px;font-size:15px}

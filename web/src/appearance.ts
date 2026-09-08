@@ -38,13 +38,15 @@ export const themes: Record<Appearance['theme'], ITheme> = {
     brightBlack:'#5c6370',brightRed:'#e57e7e',brightGreen:'#a2e5a0',brightYellow:'#efe9b3',
     brightBlue:'#a7d9ff',brightMagenta:'#3d8197',brightCyan:'#5c7ba3',brightWhite:'#ffffff',
   },
-  // Ayu Light: warm white surfaces, orange accent, and syntax colors.
+  // ayu-theme/vscode-ayu, ayu-light.json (444ef92911cb75c3933c8003e3a7c79b6b6c914f).
+  // Use terminal.* colors; VS Code falls back to terminal foreground/background
+  // for the cursor and editor.selectionBackground for selection (half when inactive).
   'ayu-light': {
-    background:'#fafafa',foreground:'#5c6166',cursor:'#ff9940',cursorAccent:'#fafafa',
-    selectionBackground:'#d1e4f4',selectionForeground:'#242936',
-    black:'#575f66',red:'#f07171',green:'#86b300',yellow:'#f2ae49',
-    blue:'#399ee6',magenta:'#a37acc',cyan:'#4cbf99',white:'#8a9199',
-    brightBlack:'#abb0b6',brightRed:'#f51818',brightGreen:'#86b300',brightYellow:'#fa8d3e',
-    brightBlue:'#55b4d4',brightMagenta:'#a37acc',brightCyan:'#4cbf99',brightWhite:'#ffffff',
+    background:'#f8f9fa',foreground:'#5c6166',cursor:'#5c6166',cursorAccent:'#f8f9fa',
+    selectionBackground:'#035bd626',selectionInactiveBackground:'#035bd613',
+    black:'#000000',red:'#f06b6c',green:'#6cbf43',yellow:'#e7a100',
+    blue:'#21a1e2',magenta:'#a176cb',cyan:'#4abc96',white:'#c7c7c7',
+    brightBlack:'#686868',brightRed:'#f07171',brightGreen:'#86b300',brightYellow:'#eba400',
+    brightBlue:'#22a4e6',brightMagenta:'#a37acc',brightCyan:'#4cbf99',brightWhite:'#d1d1d1',
   },
 };

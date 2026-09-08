@@ -65,7 +65,10 @@ browser's computer; unavailable characters fall back to Hack. Fonts load from
 Term Relay itself, never from a third-party font server.
 
 **Kitty dark** uses Kitty dark colors and complete ANSI palette.
-**Ayu light** uses the Ayu light palette for both the application and terminal.
+**Ayu light** matches the [Ayu VS Code extension's Light theme](https://github.com/ayu-theme/vscode-ayu/blob/444ef92911cb75c3933c8003e3a7c79b6b6c914f/ayu-light.json),
+including its terminal background, foreground, all 16 ANSI colors, and VS Code's
+cursor and selection defaults. The application uses its gray surfaces and orange
+accents. Select **Appearance (⚙) → Theme → Ayu light → Save** to enable it.
 Changing appearance never restarts terminal processes. Font changes refit the
 active terminal using the same shared-sizing rules as typing or focusing it.
 

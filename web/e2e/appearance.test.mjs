@@ -25,5 +25,5 @@ test('both themes explicitly define all 16 ANSI colors', () => {
     }
   }
   assert.equal(themes['kitty-dark'].background,'#101418');
-  assert.equal(themes['ayu-light'].background,'#fafafa');
+  assert.equal(themes['ayu-light'].background,'#f8f9fa');
 });
