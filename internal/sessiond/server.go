@@ -326,6 +326,7 @@ type conn struct {
 	nc       net.Conn
 	sub      *subscriber
 	attached string
+	focusedPaneID int
 	kind     string // ClientKindInteractive | ClientKindAgent | ClientKindCLI; set in attach()
 
 	// previewOn is this connection's sidebar-preview opt-in. Unlike attached
@@ -376,6 +377,7 @@ func (c *conn) serve() {
 				continue
 			}
 			if p, ok := c.srv.reg.Pane(c.attached, int(paneID)); ok {
+				c.focusedPaneID = int(paneID)
 				_, _ = p.Write(data)
 
 				if c.kind == "interactive" {
@@ -488,6 +490,7 @@ func (c *conn) handle(msg Message) {
 			return
 		}
 		if p, ok := c.srv.reg.Pane(c.attached, msg.PaneID); ok {
+			c.focusedPaneID = msg.PaneID
 			// Unlike TypeResize, pane-focus is inherently an authority-
 			// claiming action, so apply the resize unconditionally after
 			// claiming rather than gating on IsAuthoritative first.
@@ -676,6 +679,9 @@ func (c *conn) createPane(msg Message) {
 	}
 
 	title := msg.Title
+	if title == "" {
+		title = c.defaultPaneTitle(wsID)
+	}
 	if title != "" {
 		p.SetTitle(title)
 	}
@@ -696,6 +702,31 @@ func (c *conn) createPane(msg Message) {
 		ReferencePaneID: msg.ReferencePaneID,
 	})
 	c.srv.broadcastWorkspaceList()
+}
+
+func (c *conn) defaultPaneTitle(wsID string) string {
+	var source *Pane
+	if c.focusedPaneID != 0 {
+		source, _ = c.srv.reg.Pane(wsID, c.focusedPaneID)
+	}
+	if source == nil {
+		ids := c.srv.reg.PaneIDs(wsID)
+		if len(ids) > 0 {
+			source, _ = c.srv.reg.Pane(wsID, ids[0])
+		}
+	}
+	if source != nil {
+		if cwd, _, ok := foregroundCwdArgv(source.activitySnapshot().pid); ok && cwd != "" {
+			name := filepath.Base(filepath.Clean(cwd))
+			if name != "." {
+				return name
+			}
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return filepath.Base(filepath.Clean(home))
+	}
+	return ""
 }
 
 // closePane kills the pane identified by msg.PaneID in the connection's
