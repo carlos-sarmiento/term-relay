@@ -50,6 +50,19 @@ function updateControls() {
   el<HTMLButtonElement>('first-pane').disabled = !online();
   el<HTMLSelectElement>('layout').disabled = !online() || !attached;
 }
+async function recoverConnection(ws: WebSocket) {
+  // WebSocket errors do not expose HTTP status. Probe through the same auth
+  // middleware without following redirects to the identity provider.
+  let needsLogin = false;
+  try {
+    const response = await fetch('/api/health', {credentials:'same-origin',cache:'no-store',redirect:'manual',signal:AbortSignal.timeout(5000)});
+    needsLogin = response.type === 'opaqueredirect' || response.status === 401 || response.status === 403;
+  } catch { /* Network failures are retriable, not evidence of expired login. */ }
+  if (socket !== ws || online()) return;
+  el('sign-in').hidden = !needsLogin;
+  status(needsLogin ? 'Sign in to reconnect' : 'Reconnecting…', 'offline');
+  reconnectTimer = window.setTimeout(connect, Math.min(1000 * 2 ** Math.min(retry++, 4), 15000));
+}
 function connect() {
   const previous = socket; socket = undefined;
   previous?.close();
@@ -88,9 +101,8 @@ function connect() {
     requested = ''; wsAttached = false; ownSize.clear();
     for (const p of pending.values()) { clearTimeout(p.timer); p.reject(new Error('Connection interrupted')); } pending.clear();
     status('Reconnecting…', 'offline');
-    el('reconnect').hidden = false; el('sign-in').hidden = false;
-    if (retry < 5) reconnectTimer = window.setTimeout(connect, Math.min(1000 * 2 ** retry++, 15000));
-    else status('Sign in to reconnect', 'offline');
+    el('reconnect').hidden = false; el('sign-in').hidden = true;
+    void recoverConnection(ws);
   };
 }
 
@@ -115,7 +127,10 @@ function receive(m: Message) {
         action(() => attach(attached, current ? workspaceQuery(current) : undefined))();
       }
       break;
-    case 'composition':
+    case 'composition': {
+      const previousActive = m.workspaceId === attached ? active : 0;
+      const previousMaximized = m.workspaceId === attached ? maximized : 0;
+      const hadFocus = [...panes.values()].some(p => p.root.contains(document.activeElement));
       disposePanes(); attached = m.workspaceId || ''; requested = ''; wsAttached = true; ownSize.clear();
       if (m.theme && m.theme !== appearance.theme) {
         appearanceGeneration++;
@@ -124,7 +139,12 @@ function receive(m: Message) {
       }
       loadLayout(m.layout);
       for (const info of m.panes || []) addPane(info);
-      active = panes.keys().next().value || 0; maximized = 0; renderPanes(); break;
+      active = panes.has(previousActive) ? previousActive : panes.keys().next().value || 0;
+      maximized = panes.has(previousMaximized) ? previousMaximized : 0;
+      renderPanes();
+      if (hadFocus) panes.get(active)?.term.focus();
+      break;
+    }
     case 'workspace-theme':
       if (m.workspaceId === attached && m.theme && m.theme !== appearance.theme) void applyAppearance({...appearance, theme:m.theme});
       break;
@@ -261,19 +281,27 @@ async function pasteClipboard() {
   const text = await navigator.clipboard.readText();
   if (text && valid()) target.term.paste(text);
 }
+function openTerminalLink(event: MouseEvent, uri: string) {
+  if (event.button !== 0) return;
+  try {
+    const url = new URL(uri);
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+    window.open(url.href, '_blank', 'noopener,noreferrer');
+  } catch { /* Ignore malformed terminal links. */ }
+}
 function addPane(info: PaneInfo) {
   if (panes.has(info.paneId)) return;
   const root = document.createElement('section'); root.className='pane'; root.id=`pane-${info.paneId}`;
   root.setAttribute('aria-label',paneName(info));
   const label=document.createElement('span'); label.className='pane-label'; label.textContent=paneName(info); label.title=paneName(info);
   const host=document.createElement('div'); host.className='terminal-host'; root.append(label,host); el('panes').append(root);
-  const term = new Terminal({cols:info.cols||80,rows:info.rows||24,fontSize:appearance.size,fontFamily:fontFamily(appearance.font),cursorBlink:false,scrollback:5000,allowProposedApi:true,theme:themes[appearance.theme]});
+  const term = new Terminal({cols:info.cols||80,rows:info.rows||24,fontSize:appearance.size,fontFamily:fontFamily(appearance.font),cursorBlink:false,scrollback:5000,allowProposedApi:true,theme:themes[appearance.theme],linkHandler:{activate:openTerminalLink}});
   try {
   const fit = new FitAddon(); term.loadAddon(fit);
   const unicode = new Unicode11Addon(); term.loadAddon(unicode);
   term.unicode.activeVersion = '11';
   const search = new SearchAddon(); term.loadAddon(search);
-  term.loadAddon(new WebLinksAddon((event, uri) => { if (event.button === 0) window.open(uri, '_blank', 'noopener,noreferrer'); }));
+  term.loadAddon(new WebLinksAddon(openTerminalLink));
   term.open(host);
   const optionalAddon = (addon: import('@xterm/xterm').ITerminalAddon) => {
     try { term.loadAddon(addon); } catch (error) { addon.dispose(); console.warn('Optional terminal renderer unavailable', error); }
@@ -285,8 +313,11 @@ function addPane(info: PaneInfo) {
     webgl = new WebglAddon(); contextLoss = webgl.onContextLoss(disposeRendering); term.loadAddon(webgl);
   } catch (error) { disposeRendering(); console.warn('WebGL unavailable; using default renderer', error); }
   term.attachCustomKeyEventHandler(event => {
-    if (event.type === 'keydown' && event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
-      input(info.paneId, encoder.encode('\x1b[13;2u'));
+    if (event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
+      // Returning false only skips xterm handling; cancel the browser default
+      // too, otherwise keypress emits a second, unmodified Enter.
+      event.preventDefault();
+      if (event.type === 'keydown') input(info.paneId, encoder.encode('\x1b[13;2u'));
       return false;
     }
     return true;
@@ -363,8 +394,15 @@ window.addEventListener('resize',()=>{for(const id of ownSize) fitPane(id,false)
 window.addEventListener('focus',()=>{if(active&&online()&&wsAttached)fitPane(active,true);});
 window.addEventListener('keydown', event => {
   const pane = panes.get(active), target = event.target;
-  if (document.querySelector('dialog[open]') || !(target instanceof HTMLElement) || !pane?.host.contains(target)) return;
+  if (document.querySelector('dialog[open]') || !(target instanceof HTMLElement)) return;
   if (!target.classList.contains('xterm-helper-textarea') && (target.isContentEditable || target.closest('input,textarea,select'))) return;
+  if (event.metaKey && !event.ctrlKey && !event.altKey && (event.code === 'KeyW' || event.code === 'KeyT')) {
+    event.preventDefault(); event.stopImmediatePropagation();
+    if (event.code === 'KeyW' && event.shiftKey) { if (active) action(() => closeTarget('pane', active))(); }
+    else action(newPane)();
+    return;
+  }
+  if (!pane?.host.contains(target)) return;
   const ctrlCopy = event.ctrlKey && event.shiftKey && event.code === 'KeyC';
   if (!event.metaKey && !ctrlCopy) return;
   const terminal = panes.get(active)?.term;
@@ -387,11 +425,6 @@ window.addEventListener('keydown', event => {
     event.preventDefault(); event.stopImmediatePropagation();
     void navigator.serviceWorker?.getRegistrations().then(registrations => Promise.all(registrations.map(registration => registration.unregister()))).finally(() => location.reload());
     return;
-  }
-  if (event.code === 'KeyW' || event.code === 'KeyT') {
-    event.preventDefault(); event.stopImmediatePropagation();
-    if (event.code === 'KeyW' && event.shiftKey) { if (active) action(() => closeTarget('pane', active))(); }
-    else action(newPane)();
   }
 }, {capture:true});
 if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js');

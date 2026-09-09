@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 const server = await createServer({server:{host:'127.0.0.1',port:0,hmr:false},plugins:[{
   name:'browser-regression-access', enforce:'pre',
   transform(code,id) {
-    if (id.endsWith('/src/app.ts')) return code + '\nObject.assign(window,{testApp:{panes,pending,receive,connect,request,pasteClipboard,activate,removePane,WebglAddon,ImageAddon,Terminal}});';
+    if (id.endsWith('/src/app.ts')) return code + '\nObject.assign(window,{testApp:{panes,pending,receive,connect,recoverConnection,request,pasteClipboard,activate,removePane,WebglAddon,ImageAddon,Terminal}});';
   }
 }]});
 let browser;
@@ -120,7 +120,61 @@ try {
     let failed=false;const initialization=a.request({type:'create-pane'}).catch(()=>{failed=true;});const initId=JSON.parse(newest.sent.at(-1)).cid;
     newest.onmessage({data:JSON.stringify({type:'pane-added',workspaceId:'w1',paneId:9,cid:initId})});await initialization;a.Terminal.prototype.open=open;
     check(failed&&!a.panes.has(9)&&!document.querySelector('#pane-9')&&document.querySelector('#message').textContent.includes('initialization failure'),'browser-01 initialization failures are visible, cleaned up and reject request');
+    const originalFetch=window.fetch, originalTimeout=window.setTimeout;
+    const scheduled=[];
+    window.setTimeout=(callback,delay)=>{scheduled.push({callback,delay});return 0;};
+    newest.readyState=3;
+    window.fetch=async()=>({status:200,type:'basic'});
+    for(let i=0;i<8;i++) await a.recoverConnection(newest);
+    check(scheduled.length===8&&scheduled.at(-1).delay===15000&&document.querySelector('#sign-in').hidden,'reconnect keeps retrying beyond five failures without claiming login expired');
+    window.fetch=async()=>{throw new TypeError('offline');};
+    await a.recoverConnection(newest);
+    check(document.querySelector('#sign-in').hidden,'network failure does not show sign in');
+    for(const response of [{status:401},{status:403},{status:0,type:'opaqueredirect'}]) {
+      window.fetch=async()=>response;await a.recoverConnection(newest);
+      check(!document.querySelector('#sign-in').hidden,`auth response ${response.status}/${response.type} offers sign in`);
+    }
+    let resolveProbe;window.fetch=()=>new Promise(resolve=>resolveProbe=resolve);
+    const staleProbe=a.recoverConnection(newest);a.connect();const scheduledBefore=scheduled.filter(x=>x.delay===15000).length;
+    resolveProbe({status:401});await staleProbe;
+    check(document.querySelector('#sign-in').hidden&&scheduled.filter(x=>x.delay===15000).length===scheduledBefore,'stale auth probe cannot change new connection or schedule retry');
+    window.fetch=originalFetch;window.setTimeout=originalTimeout;
+    composition([{paneId:10},{paneId:11}]);a.activate(11,true);
+    composition([{paneId:10},{paneId:11}]);
+    check(a.panes.get(11).root.classList.contains('active')&&a.panes.get(11).root.contains(document.activeElement),'reconnect composition preserves active terminal and keyboard focus');
     return checks;
+  });
+  await page.evaluate(() => {
+    const ws=window.connections.at(-1);ws.readyState=1;ws.onopen();
+    window.testApp.receive({type:'composition',workspaceId:'w1',panes:[{paneId:12}]});
+    window.testApp.activate(12,true);ws.sent=[];
+  });
+  await page.keyboard.press('Shift+Enter');
+  const shiftEnter = await page.evaluate(() => window.connections.at(-1).sent.filter(x=>x instanceof Uint8Array).map(x=>new TextDecoder().decode(x.subarray(4))).join(''));
+  assert.equal(shiftEnter,'\x1b[13;2u','real Shift+Enter sends exactly one modified Enter, without a plain Enter');
+  await page.evaluate(() => {
+    const ws=window.connections.at(-1);
+    const press=(target,code,extra={})=>{
+      const event=new KeyboardEvent('keydown',{bubbles:true,cancelable:true,metaKey:true,code,...extra});
+      target.dispatchEvent(event);return event.defaultPrevented;
+    };
+    const last=()=>JSON.parse(ws.sent.at(-1));
+    const settle=()=>ws.onmessage({data:JSON.stringify({type:'ok',cid:last().cid})});
+    for(const code of ['KeyW','KeyT']) {
+      if(!press(document.body,code)||last().type!=='create-pane') throw new Error(`${code} must create from body focus`);
+      settle();
+    }
+    if(!press(document.body,'KeyW',{shiftKey:true})||last().type!=='close-intent') throw new Error('app-wide close must retain close validation');
+    settle();
+    if(press(document.body,'KeyT',{metaKey:false,ctrlKey:true})) throw new Error('Ctrl+T must remain native');
+    const field=document.querySelector('#dialog-input');
+    if(press(field,'KeyT')) throw new Error('text fields must retain native shortcuts');
+    const dialog=document.querySelector('#dialog');dialog.showModal();
+    if(press(document.body,'KeyW')) throw new Error('dialogs must retain native shortcuts');
+    dialog.close();
+    window.testApp.removePane(12);
+    if(!press(document.body,'KeyT')||last().type!=='create-pane') throw new Error('creation must work without a terminal');
+    settle();
   });
   assert.deepEqual(errors,[]);
   for(const result of results) console.log(`PASS: ${result}`);
