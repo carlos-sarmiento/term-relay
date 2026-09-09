@@ -13,12 +13,19 @@ let browser;
 const errors=[];
 try {
   const url=await Promise.race([startup,new Promise((_,reject)=>setTimeout(()=>reject(new Error('fixture startup timeout')),10000).unref())]);
-  browser=await chromium.launch({channel:'chrome',headless:true});
+  browser=await chromium.launch({headless:true});
   const contextOptions={httpCredentials:{username:'test',password:secret},viewport:{width:1440,height:960}};
   const a=await browser.newContext(contextOptions),b=await browser.newContext({...contextOptions,viewport:{width:1000,height:760}});
+  // Keep screen assertions renderer-independent from GPU availability. Dedicated
+  // browser regressions exercise WebGL and permanent context-loss fallback.
+  for (const context of [a,b]) await context.addInitScript(()=>{
+    const getContext=HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext=function(type,...args){return type==='webgl2'?null:getContext.call(this,type,...args);};
+  });
   const pageA=await a.newPage(),pageB=await b.newPage();
   for(const p of [pageA,pageB]) p.on('pageerror',e=>errors.push(String(e)));
-  await pageA.goto(url);await pageA.getByText('Connected',{exact:true}).waitFor();
+  const connected=p=>p.locator('#connection[data-state="online"]').waitFor();
+  await pageA.goto(url);await connected(pageA);
   await pageA.getByRole('button',{name:'Open terminal',exact:true}).click();
   await pageA.locator('.pane').waitFor();
   assert.equal(await pageA.locator('header,footer,.pane-header,#disconnect').count(),0);
@@ -38,54 +45,62 @@ try {
   await sees(pageA,'relay_fullscreen');await pageB.reload();await sees(pageB,'relay_fullscreen');
   await pageB.locator('.xterm-helper-textarea').first().focus();await pageB.keyboard.press('x');await sees(pageA,'relay_key_received');
   await pageB.keyboard.press('q');await type(pageB,"printf 'tui_%s\\n' exited");await sees(pageB,'tui_exited');await sees(pageA,'tui_exited');
+  // A fresh xterm must recover input modes from daemon replay, not just pixels.
+  await type(pageA,`python3 -c 'import os,termios,tty; old=termios.tcgetattr(0); tty.setraw(0); os.write(1,b"\\x1b[?1049h\\x1b[2J\\x1b[H\\x1b[?1h\\x1b[?2004hmode_"+b"ready"); data=b""; exec("while not data.endswith(bytes([27,91,50,48,49,126])):\\n data+=os.read(0,1024)"); os.write(1,b"\\x1b[?1l\\x1b[?2004l\\x1b[?1049l"); termios.tcsetattr(0,termios.TCSADRAIN,old); print("mode_"+"bytes="+data.hex())'`);
+  await sees(pageA,'mode_ready');await pageB.reload();await sees(pageB,'mode_ready');
+  await pageB.locator('.xterm-helper-textarea').first().focus();await pageB.keyboard.press('ArrowUp');
+  await pageB.locator('.xterm-helper-textarea').first().evaluate(field=>{const data=new DataTransfer();data.setData('text/plain','one\ntwo');field.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));});
+  await sees(pageB,'mode_bytes=1b4f411b5b3230307e6f6e650d74776f1b5b3230317e');
+  console.log('PASS: fresh-client daemon replay restores application Up and bracketed multiline paste bytes');
   await pageA.getByRole('button',{name:'New terminal',exact:true}).click();await pageA.waitForFunction(()=>document.querySelectorAll('.pane').length===2);
   await pageB.waitForFunction(()=>document.querySelectorAll('.pane').length===2);
   await pageA.locator('#layout').selectOption('columns');await pageB.waitForFunction(()=>document.querySelector('#layout').value==='columns');
-  await pageA.getByRole('tab').first().click();await pageA.locator('.terminal-tab').first().getByRole('button',{name:/Rename terminal/}).click();await pageA.locator('#dialog-input').fill('<img src=x onerror=alert(1)>');await pageA.locator('#dialog-ok').click();
+  await pageA.getByRole('tab').first().click();await pageA.locator('.terminal-tab').first().getByRole('button',{name:/Rename /}).click();await pageA.locator('#dialog-input').fill('<img src=x onerror=alert(1)>');await pageA.locator('#dialog-ok').click();
   await pageB.getByRole('tab',{name:'<img src=x onerror=alert(1)>',exact:true}).waitFor();assert.equal(await pageA.locator('#pane-tabs img').count(),0);
   // Closing a browser replaces the removed Disconnect button; sessions persist.
   await pageA.goto('about:blank');
   await type(pageB,"printf 'still_%s\\n' alive");await sees(pageB,'still_alive');
   await pageA.goto(url);await sees(pageA,'still_alive');
-  // Appearance applies to every pane, persists on refresh, and stays browser-local.
-  await pageA.getByRole('button',{name:'Appearance',exact:true}).click();
+  // Font and size are browser-local; the workspace theme is synchronized.
+  await pageA.getByRole('button',{name:'Settings',exact:true}).click();
   await pageA.locator('#appearance-theme').selectOption('ayu-light');await pageA.locator('#appearance-size').fill('18');await pageA.locator('#appearance-save').click();
   await pageA.waitForFunction(()=>document.documentElement.dataset.theme==='ayu-light');
-  assert.equal(await pageB.evaluate(()=>document.documentElement.dataset.theme),'kitty-dark');
+  await pageB.waitForFunction(()=>document.documentElement.dataset.theme==='ayu-light');
   for(const rows of await pageA.locator('.xterm-rows').all()) assert.equal(await rows.evaluate(el=>getComputedStyle(el).fontSize),'18px');
   await type(pageA,"printf 'font_%s\\n' changed");await sees(pageA,'font_changed');
   await mkdir('test-results',{recursive:true});await pageA.screenshot({path:'test-results/ayu-light.png',fullPage:true});
-  await pageA.getByRole('button',{name:'Appearance',exact:true}).click();await pageA.locator('#appearance-font').fill('DejaVu Sans Mono');await pageA.locator('#appearance-save').click();
+  await pageA.getByRole('button',{name:'Settings',exact:true}).click();await pageA.locator('#appearance-font').selectOption('monospace');await pageA.locator('#appearance-save').click();
   await pageA.locator('#appearance-dialog').waitFor({state:'hidden'});await pageA.reload();await sees(pageA,'font_changed');
   assert.equal(await pageA.evaluate(()=>document.documentElement.dataset.theme),'ayu-light');
-  assert.ok(await pageA.locator('.xterm-rows').first().evaluate(el=>getComputedStyle(el).fontFamily.startsWith('"DejaVu Sans Mono"')));
-  await pageA.getByRole('button',{name:'Appearance',exact:true}).click();await pageA.locator('#appearance-font').fill('url(https://evil.test)');await pageA.locator('#appearance-save').click();
-  assert.equal(await pageA.locator('#appearance-font').evaluate(el=>el.checkValidity()),false);
+  assert.ok(await pageA.locator('.xterm-rows').first().evaluate(el=>getComputedStyle(el).fontFamily.startsWith('monospace')));
+  await pageA.getByRole('button',{name:'Settings',exact:true}).click();await pageA.locator('#appearance-size').fill('999');await pageA.locator('#appearance-save').click();
+  assert.equal(await pageA.locator('#appearance-size').evaluate(el=>el.checkValidity()),false);
   await pageA.locator('#appearance-cancel').click();
-  await pageA.getByRole('button',{name:'Appearance',exact:true}).click();await pageA.locator('#appearance-reset').click();await pageA.locator('#appearance-save').click();
+  await pageA.getByRole('button',{name:'Settings',exact:true}).click();await pageA.locator('#appearance-reset').click();await pageA.locator('#appearance-save').click();
   await pageA.waitForFunction(()=>document.documentElement.dataset.theme==='kitty-dark');
   await pageB.setViewportSize({width:390,height:844});await pageB.getByRole('tab').last().click();assert.equal(await pageB.locator('.pane:not([hidden])').count(),1);
   assert.equal(await pageB.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   assert.ok(await pageB.locator('#panes').evaluate(el=>el.getBoundingClientRect().top<=78));
-  await pageB.getByRole('button',{name:'Appearance',exact:true}).click();await pageB.locator('#appearance-theme').selectOption('ayu-light');await pageB.locator('#appearance-save').click();
+  await pageB.getByRole('button',{name:'Settings',exact:true}).click();await pageB.locator('#appearance-theme').selectOption('ayu-light');await pageB.locator('#appearance-save').click();
   await pageB.waitForFunction(()=>document.documentElement.dataset.theme==='ayu-light');
   // A newly selected narrow client controls the PTY size; the observer follows it.
   await type(pageB,'stty size');
   await pageB.waitForTimeout(250);
-  await pageA.getByRole('button',{name:'+ Workspace',exact:true}).click();await pageA.locator('#dialog-input').fill('Builds');
-  const workspacePagePromise=a.waitForEvent('page');await pageA.locator('#dialog-ok').click();const workspacePage=await workspacePagePromise;
-  await workspacePage.getByText('Connected',{exact:true}).waitFor();await workspacePage.locator('.pane').waitFor();
+  const workspacePage=await a.newPage();workspacePage.on('pageerror',e=>errors.push(String(e)));await workspacePage.goto(`${url}?workspace=Builds`);
+  await connected(workspacePage);await workspacePage.getByRole('button',{name:'Open terminal',exact:true}).click();await workspacePage.locator('.pane').waitFor();
   await type(workspacePage,"printf 'isolated_%s\\n' workspace");await sees(workspacePage,'isolated_workspace');
-  const buildsOption=pageB.locator('#workspace-select option').filter({hasText:'Builds'});await buildsOption.waitFor();await pageB.locator('#workspace-select').selectOption({label:/Builds/});await sees(pageB,'isolated_workspace');
+  await pageB.goto(`${url}?workspace=Builds`);await sees(pageB,'isolated_workspace');
   await mkdir('test-results',{recursive:true});await workspacePage.screenshot({path:'test-results/desktop.png',fullPage:true});await pageB.screenshot({path:'test-results/mobile.png',fullPage:true});
-  await workspacePage.getByRole('button',{name:'Close workspace',exact:true}).click();await workspacePage.locator('#dialog-ok').click();
-  await workspacePage.waitForFunction(()=>!document.querySelector('#workspace-select')?.textContent.includes('Builds'));
-  await pageB.waitForFunction(()=>![...document.querySelectorAll('#workspace-select option')].some(option=>option.textContent.includes('Builds')));
+  // Leave the named URL before destroying it: a missing named URL creates it.
+  await pageB.goto(url);await connected(pageB);
+  await workspacePage.getByRole('button',{name:'Settings',exact:true}).click();await workspacePage.getByTitle('Destroy Builds',{exact:true}).click();await workspacePage.locator('#dialog-ok').click();
+  await workspacePage.waitForFunction(()=>!document.querySelector('#workspace-management').textContent.includes('Builds'));
+  await pageB.waitForFunction(()=>!document.querySelector('#workspace-management').textContent.includes('Builds'));
   assert.deepEqual(errors,[]);
   // Invalid persisted values safely return to bundled defaults.
   await pageA.evaluate(()=>localStorage.setItem('term-relay.appearance','{"font":"<script>","size":999,"theme":"evil"}'));
-  await pageA.reload();await pageA.getByText('Connected',{exact:true}).waitFor();
-  await pageA.getByRole('button',{name:'Appearance',exact:true}).click();assert.equal(await pageA.locator('#appearance-font').inputValue(),'Hack Nerd Font Mono');assert.equal(await pageA.locator('#appearance-size').inputValue(),'14');await pageA.locator('#appearance-cancel').click();
+  await pageA.reload();await connected(pageA);
+  await pageA.getByRole('button',{name:'Settings',exact:true}).click();await pageA.locator('#appearance-dialog').waitFor({state:'visible'});assert.equal(await pageA.locator('#appearance-font').inputValue(),'Hack Nerd Font Mono');assert.equal(await pageA.locator('#appearance-size').inputValue(),'14');await pageA.locator('#appearance-cancel').click();
   console.log('PASS: shared terminals/TUI replay, compact desktop/mobile layout, bundled fonts, themes, persistent validated appearance, rename/close and reconnect.');
 } finally {
   await browser?.close();child.kill('SIGTERM');await Promise.race([once(child,'exit'),new Promise(resolve=>setTimeout(resolve,5000).unref())]);

@@ -1,4 +1,4 @@
-FROM node:22-alpine AS web
+FROM node:alpine AS web
 WORKDIR /src/web
 COPY web/package*.json ./
 RUN npm ci --ignore-scripts --no-fund
@@ -16,9 +16,11 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/term-relay ./cmd/term-relay
 FROM alpine:latest
 COPY --from=build /out/term-relay /usr/local/bin/term-relay
 COPY docker/debug-entrypoint.sh /usr/local/bin/debug-entrypoint.sh
+COPY docker/debug.toml /etc/term-relay/debug.toml
 RUN mkdir -p /var/lib/term-relay \
     && chmod 1777 /var/lib/term-relay \
-    && chmod a+rx /usr/local/bin/term-relay /usr/local/bin/debug-entrypoint.sh
+    && chmod a+rx /usr/local/bin/term-relay /usr/local/bin/debug-entrypoint.sh \
+    && chmod -R a+rX /usr/local/bin /etc/term-relay
 WORKDIR /var/lib/term-relay
 EXPOSE 8321
 USER 1000:1000

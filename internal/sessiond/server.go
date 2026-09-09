@@ -24,7 +24,7 @@ const (
 // attach.
 type Server struct {
 	started  atomic.Bool
-	opMu     sync.Mutex // serializes structural operations from different clients
+	opMu     sync.Mutex // operations and prompt title mutation/broadcast; acquired before registry/pane/mu locks
 	saveMu   sync.Mutex
 	recovery *recoveryState
 	reg      *Registry
@@ -64,9 +64,15 @@ func (s *Server) Registry() *Registry { return s.reg }
 // cancelled. It returns nil on a graceful (ctx-driven) shutdown and a non-nil
 // error only for an unexpected accept/listen failure.
 //
-// It is the Unix-socket half only: everything from the cold-start workspace
-// onward lives in Serve, which is listener-agnostic.
+// It owns pane cleanup as well as the socket. Use ListenAndServeRecovery to
+// include recovery persistence in the same ownership interval.
 func (s *Server) ListenAndServe(ctx context.Context) error {
+	return s.ListenAndServeRecovery(ctx, "")
+}
+
+// ListenAndServeRecovery owns recovery loading, periodic/final saves and pane
+// cleanup under the socket lock. A competing daemon has no recovery side effects.
+func (s *Server) ListenAndServeRecovery(ctx context.Context, statePath string) (result error) {
 	dir := filepath.Dir(s.socket)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -76,6 +82,11 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		return err
 	}
 	defer release()
+	if statePath != "" {
+		if err := s.Restore(statePath); err != nil {
+			return err
+		}
+	}
 
 	ln, err := net.Listen("unix", s.socket)
 	if err != nil {
@@ -86,6 +97,34 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		return err
 	}
 
+	writerCtx, cancelWriter := context.WithCancel(ctx)
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		if statePath == "" {
+			return
+		}
+		ticker := time.NewTicker(30 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-writerCtx.Done():
+				return
+			case <-ticker.C:
+				if err := s.Save(statePath); err != nil {
+					log.Printf("snapshot: %v", err)
+				}
+			}
+		}
+	}()
+	defer func() {
+		cancelWriter()
+		<-writerDone
+		if statePath != "" {
+			result = errors.Join(result, s.Save(statePath))
+		}
+		s.ClosePanes()
+	}()
 	return s.Serve(ctx, ln)
 }
 
@@ -111,29 +150,36 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // D2b). The listener parameter exists so that step is a change to auth policy
 // rather than another change to this function.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	ctx, cancel := context.WithCancel(ctx)
+	var workers sync.WaitGroup
+	defer func() {
+		cancel()
+		_ = ln.Close()
+		s.mu.Lock()
+		for c := range s.conns {
+			c.sub.Close()
+		}
+		s.mu.Unlock()
+		workers.Wait()
+	}()
 	if err := s.restoreShells(); err != nil {
 		_ = ln.Close()
 		return err
 	}
-	defer func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		for c := range s.conns {
-			c.sub.Close()
-		}
-	}()
 	// Cold-start: ensure the first attach always lands somewhere.
 	s.reg.EnsureDefault()
 	s.started.Store(true)
 
+	workers.Add(2)
 	go func() {
+		defer workers.Done()
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
 
 	// Sidebar preview tiles. Costs nothing until a connection opts in, and
 	// stops on the same ctx cancellation that closes the listener.
-	go s.previewLoop(ctx)
+	go func() { defer workers.Done(); s.previewLoop(ctx) }()
 
 	for {
 		nc, err := ln.Accept()
@@ -153,7 +199,8 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		s.mu.Lock()
 		s.conns[c] = true
 		s.mu.Unlock()
-		go c.serve()
+		workers.Add(1)
+		go func() { defer workers.Done(); c.serve() }()
 	}
 }
 
@@ -650,12 +697,7 @@ func (c *conn) createPane(msg Message) {
 	cols, rows := sizeOrDefault(msg.Cols, msg.Rows)
 	ready := make(chan struct{})
 	defer close(ready)
-	onPromptFn := func(id int, m *Message) {
-		c.refreshDefaultPaneTitle(wsID, id)
-		m.WorkspaceID = wsID
-		m.PaneID = id
-		c.srv.broadcast(wsID, m)
-	}
+	onPromptFn := c.srv.promptCallback(wsID, ready)
 	ws, _ := c.srv.reg.Get(wsID)
 	theme := DefaultTheme
 	if ws != nil && ValidTheme(ws.Theme) {
@@ -716,17 +758,29 @@ func (c *conn) createPane(msg Message) {
 	c.srv.broadcastWorkspaceList()
 }
 
-func (c *conn) refreshDefaultPaneTitle(wsID string, paneID int) {
-	p, ok := c.srv.reg.Pane(wsID, paneID)
+// Installed before readLoop starts. ready publishes registration and initial
+// titles; opMu orders automatic mutations and broadcasts with explicit renames.
+func (s *Server) promptCallback(wsID string, ready <-chan struct{}) func(int, *Message) {
+	return func(id int, m *Message) {
+		<-ready
+		s.opMu.Lock()
+		defer s.opMu.Unlock()
+		s.refreshDefaultPaneTitle(wsID, id)
+		m.WorkspaceID, m.PaneID = wsID, id
+		s.broadcast(wsID, m)
+	}
+}
+
+// Caller holds opMu. Process inspection never holds the pane lock.
+func (s *Server) refreshDefaultPaneTitle(wsID string, paneID int) {
+	p, ok := s.reg.Pane(wsID, paneID)
 	if !ok || p.TitleExplicit() {
 		return
 	}
 	title := paneDirectoryName(p)
-	if title == "" || title == p.Info().Title {
-		return
+	if p.SetDefaultTitle(title) {
+		s.broadcast(wsID, &Message{Type: TypePaneRenamed, PaneID: paneID, Name: title})
 	}
-	p.SetDefaultTitle(title)
-	c.srv.broadcast(wsID, &Message{Type: TypePaneRenamed, PaneID: paneID, Name: title})
 }
 
 func (c *conn) defaultPaneTitle(wsID string) string {

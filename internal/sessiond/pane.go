@@ -1,12 +1,12 @@
 package sessiond
 
 import (
-	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,7 +28,7 @@ type Pane struct {
 	// held and binds close tickets independently of the root-process generation.
 	targetGeneration uint64
 
-	mu   sync.Mutex // guards cols/rows/authorityConn/authorityAt
+	mu   sync.Mutex // guards title/explicit ownership, cols/rows and resize authority
 	cols int
 	rows int
 
@@ -60,6 +60,7 @@ type Pane struct {
 	onPromptPtr atomic.Pointer[func(int, *Message)] // written once (createPane), read by readLoop
 
 	closeOnce sync.Once
+	readDone  chan struct{}
 }
 
 // resolveArgv returns argv unchanged, or a login-shell invocation when argv is
@@ -202,6 +203,7 @@ func newPane(
 	if vtb, ok := buf.(*VTBuffer); ok {
 		go forwardQueryReplies(ptmx, vtb)
 	}
+	p.readDone = make(chan struct{})
 	go p.readLoop(generation)
 	return p, nil
 }
@@ -263,70 +265,91 @@ func slaveIsRawNoEcho(ptmx *os.File) bool {
 	return t.Lflag&unix.ECHO == 0
 }
 
-// scanOSC133 searches data for an OSC 133;D sequence (command-done marker) and
-// returns the exit code and whether one was found. The terminator must be present
-// in the same read buffer (BEL \x07 or ST \x1b\\); partial sequences without a
-// terminator return (0, false) — do not buffer across reads.
-func scanOSC133(data []byte) (exitCode int, found bool) {
-	prefix := []byte("\x1b]133;D")
-	idx := bytes.Index(data, prefix)
-	if idx == -1 {
-		return 0, false
-	}
-	rest := data[idx+len(prefix):]
+// osc133Parser retains at most one bounded OSC payload across PTY reads.
+// ESC ] resynchronizes even after malformed or oversized input.
+type osc133Parser struct {
+	payload                  [64]byte
+	n                        int
+	active, escape, overflow bool
+}
 
-	// Locate the earliest terminator: BEL (\x07) or ST (\x1b\\).
-	belIdx := bytes.IndexByte(rest, '\x07')
-	stIdx := bytes.Index(rest, []byte("\x1b\\"))
-
-	termIdx := -1
-	switch {
-	case belIdx == -1 && stIdx == -1:
-		// No terminator in this read — do not buffer across reads.
-		return 0, false
-	case belIdx == -1:
-		termIdx = stIdx
-	case stIdx == -1:
-		termIdx = belIdx
-	default:
-		if belIdx < stIdx {
-			termIdx = belIdx
-		} else {
-			termIdx = stIdx
+func (p *osc133Parser) feed(data []byte, emit func(int)) {
+	for _, b := range data {
+		if p.escape {
+			p.escape = false
+			if b == ']' {
+				p.active, p.overflow, p.n = true, false, 0
+				continue
+			}
+			if b == '\\' && p.active {
+				p.finish(emit)
+				continue
+			}
+			p.active = false
+		}
+		if b == '\x1b' {
+			p.escape = true
+		} else if p.active && b == '\x07' {
+			p.finish(emit)
+		} else if p.active {
+			if p.n < len(p.payload) {
+				p.payload[p.n] = b
+				p.n++
+			} else {
+				p.overflow = true
+			}
 		}
 	}
+}
 
-	params := rest[:termIdx]
-	if len(params) == 0 {
-		// \x1b]133;D<terminator> — done, code 0.
-		return 0, true
+func (p *osc133Parser) finish(emit func(int)) {
+	p.active = false
+	if p.overflow {
+		return
 	}
-	if params[0] != ';' {
-		// Unexpected content between D and terminator (e.g., "Done").
-		return 0, false
+	s := string(p.payload[:p.n])
+	if s == "133;D" {
+		emit(0)
+		return
 	}
-	// params is ";exitcode" — skip the leading semicolon.
-	code, err := strconv.Atoi(string(params[1:]))
-	if err != nil {
-		// Malformed exit code; treat as done with code 0.
-		return 0, true
+	if !strings.HasPrefix(s, "133;D;") {
+		return
 	}
-	return code, true
+	value := strings.TrimPrefix(s, "133;D;")
+	if value == "" {
+		return
+	}
+	for _, b := range value {
+		if b < '0' || b > '9' {
+			return
+		}
+	}
+	if code, err := strconv.Atoi(value); err == nil {
+		emit(code)
+	}
+}
+
+// scanOSC133 is the single-buffer convenience wrapper used by parser tests.
+func scanOSC133(data []byte) (exitCode int, found bool) {
+	var parser osc133Parser
+	parser.feed(data, func(code int) {
+		if !found {
+			exitCode, found = code, true
+		}
+	})
+	return
 }
 
 // readLoop pumps PTY output into the buffer and onData callback until the PTY
 // closes, then reaps the child and fires onExit exactly once.
 func (p *Pane) readLoop(generation uint64) {
+	defer close(p.readDone)
+	var parser osc133Parser
 	chunk := make([]byte, 32*1024)
 	for {
 		n, err := p.ptmx.Read(chunk)
 		if n > 0 {
 			data := chunk[:n]
-			if code, prompted := scanOSC133(data); prompted {
-				if fn := p.onPromptPtr.Load(); fn != nil {
-					(*fn)(p.LocalID, &Message{Type: TypeShellPrompt, ExitCode: code})
-				}
-			}
 			commit := func() { _, _ = p.buf.Write(data); p.noteWrite(time.Now()) }
 			if p.publish != nil {
 				p.publish(data, commit)
@@ -338,6 +361,11 @@ func (p *Pane) readLoop(generation uint64) {
 					p.onData(p.LocalID, cp)
 				}
 			}
+			parser.feed(data, func(code int) {
+				if fn := p.onPromptPtr.Load(); fn != nil {
+					(*fn)(p.LocalID, &Message{Type: TypeShellPrompt, ExitCode: code})
+				}
+			})
 		}
 		if err != nil {
 			break
@@ -504,11 +532,16 @@ func (p *Pane) SetTitle(name string) {
 	p.titleExplicit = true
 }
 
-func (p *Pane) SetDefaultTitle(name string) {
+// SetDefaultTitle atomically updates an automatic title, preserving explicit
+// ownership even if process inspection raced with SetTitle. It reports change.
+func (p *Pane) SetDefaultTitle(name string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.titleExplicit || name == "" || p.Title == name {
+		return false
+	}
 	p.Title = name
-	p.titleExplicit = false
+	return true
 }
 
 func (p *Pane) TitleExplicit() bool {

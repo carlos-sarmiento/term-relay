@@ -1,4 +1,5 @@
 services:
+  # Open http://localhost:18321; see docker/README.md for the optional proxy URL.
   term-relay-debug:
     build:
       context: .
@@ -9,6 +10,7 @@ services:
       - ./docker/debug.toml:/etc/term-relay/debug.toml:ro
     labels:
       - traefik.enable=true
+      - traefik.docker.network=term-relay-debug
       - traefik.http.routers.term-relay-debug.rule=Host(`term-relay-debug.localhost`)
       - traefik.http.routers.term-relay-debug.entrypoints=web
       - traefik.http.services.term-relay-debug.loadbalancer.server.port=8321

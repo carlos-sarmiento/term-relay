@@ -20,6 +20,39 @@ import (
 func testConfig() Config {
 	return Config{PublicOrigin: "https://terminal.example.test", TrustedProxyIPs: []string{"192.0.2.2"}, AllowedUsers: []string{"owner@example.test"}, SessionSocket: "/nonexistent"}
 }
+
+func TestDebugOriginsExactAndDevelopmentOnly(t *testing.T) {
+	for _, dev := range []bool{false, true} {
+		cfg := testConfig()
+		cfg.DevNoAuth = dev
+		cfg.DevOrigins = []string{"http://localhost:18321", "http://term-relay-debug.localhost"}
+		s := testServer(t, cfg)
+		for _, origin := range []string{cfg.PublicOrigin, cfg.DevOrigins[0], cfg.DevOrigins[1], "http://evil.test", "https://localhost:18321", "http://localhost:18322", "http://localhost:18321/", "null", ""} {
+			r := httptest.NewRequest("GET", "/ws", nil)
+			r.Host = "terminal.example.test"
+			r.RemoteAddr = "192.0.2.2:1234"
+			r.Header.Set("X-Forwarded-User", "owner@example.test")
+			r.Header.Set("Origin", origin)
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			want := http.StatusForbidden
+			if origin == cfg.PublicOrigin || dev && (origin == cfg.DevOrigins[0] || origin == cfg.DevOrigins[1]) {
+				want = http.StatusServiceUnavailable // Passed origin check; no daemon.
+			}
+			if w.Code != want {
+				t.Fatalf("dev=%v origin=%q: got %d want %d", dev, origin, w.Code, want)
+			}
+		}
+	}
+	for _, origin := range []string{"*", "http://*.localhost", "http://localhost/path", "http://user@localhost", "http://localhost?", "http://localhost#fragment", "ftp://localhost"} {
+		cfg := testConfig()
+		cfg.DevNoAuth = true
+		cfg.DevOrigins = []string{origin}
+		if _, err := New(cfg, fstest.MapFS{}, nil); err == nil {
+			t.Fatalf("accepted invalid debug origin %q", origin)
+		}
+	}
+}
 func testServer(t *testing.T, cfg Config) *Server {
 	t.Helper()
 	s, err := New(cfg, fstest.MapFS{"index.html": {Data: []byte("terminal")}}, nil)
@@ -61,6 +94,9 @@ func TestProxyBoundary(t *testing.T) {
 			}
 			if w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Security-Policy") == "" {
 				t.Fatal("missing browser hardening")
+			}
+			if policy := w.Header().Get("Content-Security-Policy"); !strings.Contains(policy, "script-src 'self' 'wasm-unsafe-eval';") || strings.Contains(policy, "'unsafe-eval'") {
+				t.Fatalf("image decoder needs WebAssembly without JavaScript eval: %s", policy)
 			}
 			if got := w.Header().Get("Permissions-Policy"); !strings.Contains(got, "clipboard-read=(self)") || !strings.Contains(got, "clipboard-write=(self)") {
 				t.Fatalf("clipboard permissions policy = %q", got)
@@ -116,10 +152,10 @@ func TestBrowserVocabulary(t *testing.T) {
 	}
 }
 
-// This crosses the real auth middleware, WebSocket relay, Unix protocol and PTY.
-func TestTwoBrowsersShareShellAndReconnect(t *testing.T) {
+func integrationDaemon(t *testing.T) (context.Context, string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	sock := filepath.Join(t.TempDir(), "run", "sessiond.sock")
 	daemon, err := sessiond.NewServer(sock)
 	if err != nil {
@@ -139,6 +175,44 @@ func TestTwoBrowsersShareShellAndReconnect(t *testing.T) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
+	return ctx, sock
+}
+
+func TestDebugOriginWebSocketUpgrades(t *testing.T) {
+	ctx, sock := integrationDaemon(t)
+	cfg := testConfig()
+	cfg.DevNoAuth = true
+	cfg.SessionSocket = sock
+	cfg.PublicOrigin = "http://localhost:18321"
+	cfg.DevOrigins = []string{"http://127.0.0.1:18321", "http://term-relay-debug.localhost:18321", "http://term-relay-debug.localhost"}
+	s := testServer(t, cfg)
+	httpSrv := httptest.NewServer(s)
+	defer httpSrv.Close()
+	for _, tc := range []struct {
+		origin string
+		status int
+	}{
+		{cfg.PublicOrigin, 101},
+		{cfg.DevOrigins[0], 101},
+		{cfg.DevOrigins[1], 101},
+		{cfg.DevOrigins[2], 101},
+		{"https://localhost:18321", 403},
+		{"http://localhost:18322", 403},
+		{"http://evil.test", 403},
+	} {
+		ws, res, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpSrv.URL, "http")+"/ws", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": []string{tc.origin}}})
+		if ws != nil {
+			ws.CloseNow()
+		}
+		if res == nil || res.StatusCode != tc.status || (tc.status == 101 && err != nil) {
+			t.Fatalf("origin=%q response=%v err=%v; want %d", tc.origin, res, err, tc.status)
+		}
+	}
+}
+
+// This crosses the real auth middleware, WebSocket relay, Unix protocol and PTY.
+func TestTwoBrowsersShareShellAndReconnect(t *testing.T) {
+	ctx, sock := integrationDaemon(t)
 	cfg := testConfig()
 	cfg.TrustedProxyIPs = []string{"127.0.0.1"}
 	cfg.SessionSocket = sock

@@ -24,6 +24,7 @@ import (
 type Config struct {
 	Listen          string   `toml:"listen"`
 	PublicOrigin    string   `toml:"public_origin"`
+	DevOrigins      []string `toml:"dev_origins"`
 	TrustedProxyIPs []string `toml:"trusted_proxy_ips"`
 	AllowedUsers    []string `toml:"allowed_users"`
 	// Optional defense in depth: Traefik overwrites X-Term-Relay-Proxy-Token.
@@ -49,6 +50,14 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 	u, err := url.Parse(cfg.PublicOrigin)
 	if err != nil || u == nil || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" || u.ForceQuery {
 		return nil, errors.New("public_origin must be an exact origin without credentials, path, query or fragment")
+	}
+	if cfg.DevNoAuth {
+		for _, origin := range cfg.DevOrigins {
+			v, err := url.Parse(origin)
+			if err != nil || v == nil || v.Host == "" || v.User != nil || v.Path != "" || v.RawQuery != "" || v.Fragment != "" || v.Opaque != "" || v.ForceQuery || (v.Scheme != "http" && v.Scheme != "https") || strings.ContainsAny(origin, "*?[]\\ \t\r\n") {
+				return nil, fmt.Errorf("invalid exact dev_origin %q", origin)
+			}
+		}
 	}
 	// HTTP is accepted only for isolated local development with the same auth checks.
 	ip, _ := netip.ParseAddr(u.Hostname())
@@ -93,13 +102,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), clipboard-read=(self), clipboard-write=(self)")
-	// xterm positions cells with inline styles; scripts remain same-origin only.
+	// xterm positions cells with inline styles. The bundled image decoder needs
+	// WebAssembly compilation, but JavaScript eval and remote scripts stay blocked.
 	wsOrigin := *s.origin
 	wsOrigin.Scheme = "wss"
 	if s.origin.Scheme == "http" {
 		wsOrigin.Scheme = "ws"
 	}
-	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' "+wsOrigin.String()+"; worker-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' "+wsOrigin.String()+"; worker-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'")
 	if !s.cfg.DevNoAuth {
 		peer, err := netip.ParseAddrPort(r.RemoteAddr)
 		if err != nil || !s.peers[peer.Addr().Unmap()] {
@@ -134,7 +144,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/ws":
-		if r.Method != http.MethodGet || len(r.Header.Values("Origin")) != 1 || r.Header.Get("Origin") != s.cfg.PublicOrigin {
+		if r.Method != http.MethodGet || len(r.Header.Values("Origin")) != 1 || !s.allowedOrigin(r.Header.Get("Origin")) {
 			http.Error(w, "invalid websocket origin", http.StatusForbidden)
 			return
 		}
@@ -151,6 +161,20 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) allowedOrigin(origin string) bool {
+	if origin == s.cfg.PublicOrigin {
+		return true
+	}
+	if s.cfg.DevNoAuth {
+		for _, allowed := range s.cfg.DevOrigins {
+			if origin == allowed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // Every browser has one daemon connection. Disconnecting a browser closes only
 // that subscription; the independent session daemon continues owning the PTYs.
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
@@ -162,7 +186,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer daemon.Close()
-	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{OriginPatterns: []string{s.origin.Host}, CompressionMode: websocket.CompressionDisabled})
+	// ServeHTTP already checks the entire Origin exactly, including its scheme
+	// and port. Do not reinterpret configured origins as wildcard patterns.
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
 		return
 	}

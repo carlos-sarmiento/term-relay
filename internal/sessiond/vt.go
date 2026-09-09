@@ -90,53 +90,22 @@ type VTBuffer struct {
 	emu   *vt.SafeEmulator
 	total uint64 // total bytes ever written
 
-	// savedCursor shadow-tracks charmbracelet/x/vt's private DECSC/SCOSC
-	// saved-cursor register, since x/vt exposes no public accessor for it.
-	// It exists solely to inform replay (serializeGrid) — the live emulator
-	// handles its own internal DECRC/SCORC restore correctly regardless of
-	// this tracker.
-	savedCursor      struct{ row, col int }
-	savedCursorValid bool
-
-	// scanParser is a single ansi.Parser reused across every Write call to
-	// shadow-scan for DECSC/SCOSC and alt-screen-entry sequences — mirroring
-	// TrackedBuffer's pattern of constructing the parser once and calling
-	// Reset() before each Parse(), rather than allocating a fresh
-	// ansi.NewParser() (32-int params slice + 64KB data buffer) on every
-	// 32KB PTY read. scanFound/scanEnteredAltScreen are the handler's output
-	// for the call in progress; all of these fields are safe to reuse
-	// without locking because Write holds b.mu.Lock() for its entire body,
-	// so no two scans ever overlap.
-	scanParser           *ansi.Parser
-	scanFound            bool
-	scanEnteredAltScreen bool
-
-	// mouseTrackingMode and mouseSGR shadow-track the PTY-side application's
-	// current mouse-tracking DECSET mode, since x/vt's Emulator exposes no
-	// public accessor for its private mode map (same reason savedCursor is
-	// shadow-tracked above). Unlike scanFound/scanEnteredAltScreen (reset on
-	// every Write call to answer "did THIS chunk contain X"), these are
-	// sticky across the pane's whole lifetime, updated in place whenever a
-	// matching DECSET/DECRST sequence is observed.
-	//
-	// Why this matters: on a full browser page refresh, xterm.js recreates
-	// its Terminal instance from scratch with mouse tracking disabled by
-	// default. The replay stream is the ONLY way the fresh client learns the
-	// PTY-side app (e.g. a modern TUI like OpenCode) already turned mouse
-	// tracking on. Without replaying the enabling DECSET sequence, xterm.js
-	// falls back to its legacy wheel-to-arrow-key emulation, which most TUIs
-	// interpret as scrollback/history navigation rather than mouse-wheel
-	// scroll — see serializeGrid.
-	//
-	//   - mouseTrackingMode: 0 (off) or the last of 1000 (X10)/1002 (button-
-	//     event)/1003 (any-event) DECSET'd. These are mutually exclusive by
-	//     convention (an app enables at most one at a time), so a single int
-	//     suffices; setting one implicitly does not clear another explicitly
-	//     enabled mode, matching how most TUIs actually toggle between them.
-	//   - mouseSGR: 1006 (SGR extended mouse coordinate encoding), tracked
-	//     independently since it can be toggled alongside any of the above.
+	// Saved registers belong to their respective screens. The emulator invokes
+	// our observers at sequence dispatch, with all preceding text applied.
+	savedCursors [2]struct {
+		position struct{ row, col int }
+		valid    bool
+	}
 	mouseTrackingMode int
 	mouseSGR          bool
+	applicationCursor bool
+	bracketedPaste    bool
+	applicationKeypad bool
+	leftRightMargins  bool
+	altScreenMode     int
+	// Position immediately before the next parameter in a DECSET group.
+	modeCursor struct{ row, col int }
+	modeScreen int
 
 	// mainScreenSnapshot holds the rendered main-screen (scrollback + visible
 	// grid, same form serializeGrid's primary-screen branch already emits)
@@ -147,6 +116,7 @@ type VTBuffer struct {
 	// the first alt-screen entry is observed; serializeGrid falls back to
 	// today's behavior (no pre-emission) when nil.
 	mainScreenSnapshot []byte
+	mainCursor         struct{ row, col int }
 
 	// history is this pane's bounded ring of finalized, plain-text lines that
 	// have scrolled off the top of the live grid, oldest first. A line enters
@@ -166,36 +136,63 @@ type VTBuffer struct {
 	sbSeen int
 }
 
-// scanWriteEvents reports two independent conditions found in p during a
-// single ansi-parser pass, using the persistent b.scanParser set up once in
-// NewVTBuffer:
-//
-//   - savedCursor: p contains a DECSC (ESC 7) or SCOSC (CSI s) save-cursor
-//     sequence. DECRC (ESC 8) and SCORC (CSI u) are intentionally not
-//     tracked here — x/vt's own internal restore is correct for the live
-//     session; this exists solely to inform replay's synthetic preamble
-//     (see serializeGrid), not to implement save/restore semantics itself.
-//
-//   - enteredAltScreen: p contains a DECSET private-mode set (CSI ?h) for
-//     mode 1049, 1047, or 47 — the sequences that enter alternate-screen
-//     mode. Matches the same mode set tracked.go's onCSI already treats as
-//     alt-screen entry/exit.
-//
-// As a side effect (not returned — see mouseTrackingMode/mouseSGR's doc
-// comment for why these are sticky rather than per-call), the same parser
-// pass also updates b.mouseTrackingMode and b.mouseSGR directly whenever a
-// DECSET/DECRST for mode 1000/1002/1003/1006 is observed.
-//
-// It resets and reuses b.scanParser (constructed once in NewVTBuffer) rather
-// than allocating a new *ansi.Parser per call. Callers must hold b.mu for the
-// duration of the call — the shared scan fields are not otherwise
-// synchronized.
-func (b *VTBuffer) scanWriteEvents(p []byte) (savedCursor, enteredAltScreen bool) {
-	b.scanFound = false
-	b.scanEnteredAltScreen = false
-	b.scanParser.Reset()
-	b.scanParser.Parse(p)
-	return b.scanFound, b.scanEnteredAltScreen
+// saveCursorLocked observes the active screen's saved-position register.
+func (b *VTBuffer) saveCursorLocked() {
+	i := 0
+	if b.emu.Emulator.IsAltScreen() {
+		i = 1
+	}
+	pos := b.emu.Emulator.CursorPosition()
+	b.savedCursors[i].position.row = pos.Y
+	b.savedCursors[i].position.col = pos.X
+	b.savedCursors[i].valid = true
+}
+
+// observeModeLocked runs after each individual mode parameter is applied,
+// including grouped DECSET/DECRST and the emulator's full reset.
+func (b *VTBuffer) observeModeLocked(mode ansi.Mode, set bool) {
+	switch mode {
+	case ansi.ModeCursorKeys:
+		b.applicationCursor = set
+	case ansi.ModeBracketedPaste:
+		b.bracketedPaste = set
+	case ansi.ModeNumericKeypad:
+		b.applicationKeypad = set
+	case ansi.ModeLeftRightMargin:
+		b.leftRightMargins = set
+	case ansi.ModeMouseNormal, ansi.ModeMouseButtonEvent, ansi.ModeMouseAnyEvent:
+		if set {
+			b.mouseTrackingMode = int(mode.(ansi.DECMode))
+		} else {
+			b.mouseTrackingMode = 0
+		}
+	case ansi.ModeMouseExtSgr:
+		b.mouseSGR = set
+	case ansi.ModeSaveCursor:
+		if set {
+			b.saveCursorLocked()
+		}
+	case ansi.ModeAltScreenSaveCursor:
+		if set {
+			b.savedCursors[b.modeScreen].position = b.modeCursor
+			b.savedCursors[b.modeScreen].valid = true
+		}
+	}
+	if set && b.modeScreen == 0 && b.emu.Emulator.IsAltScreen() {
+		if mode == ansi.ModeAltScreen || mode == ansi.ModeAltScreenSaveCursor {
+			b.altScreenMode = int(mode.(ansi.DECMode))
+		}
+	}
+	b.observeModePositionLocked()
+}
+
+func (b *VTBuffer) observeModePositionLocked() {
+	pos := b.emu.Emulator.CursorPosition()
+	b.modeCursor.row, b.modeCursor.col = pos.Y, pos.X
+	b.modeScreen = 0
+	if b.emu.Emulator.IsAltScreen() {
+		b.modeScreen = 1
+	}
 }
 
 // captureMainScreenSnapshot renders the current main screen — scrollback
@@ -213,6 +210,8 @@ func (b *VTBuffer) captureMainScreenSnapshot() {
 		out = append(out, "\r\n"...)
 	}
 	out = append(out, strings.ReplaceAll(b.emu.Emulator.Render(), "\n", "\r\n")...)
+	pos := b.emu.Emulator.CursorPosition()
+	b.mainCursor.row, b.mainCursor.col = pos.Y, pos.X
 	b.mainScreenSnapshot = out
 }
 
@@ -233,47 +232,59 @@ func NewVTBufferWithTheme(w, h int, theme string) *VTBuffer {
 	// line before we have mirrored it.
 	emu.SetScrollbackSize(vtEmuScrollbackHeadroom)
 	b := &VTBuffer{emu: emu, replyDone: make(chan struct{})}
-	b.scanParser = ansi.NewParser()
-	b.scanParser.SetHandler(ansi.Handler{
-		HandleEsc: func(cmd ansi.Cmd) {
-			if cmd.Final() == '7' { // DECSC
-				b.scanFound = true
+	// Hooks run before the built-in handlers and return false to preserve
+	// their behavior. Use the raw emulator only: Write already holds b.mu.
+	emu.Emulator.RegisterEscHandler('7', func() bool {
+		b.saveCursorLocked()
+		return false
+	})
+	emu.Emulator.RegisterCsiHandler(ansi.Command(0, 0, 's'), func(_ ansi.Params) bool {
+		if !b.leftRightMargins {
+			b.saveCursorLocked()
+		}
+		return false
+	})
+	emu.Emulator.RegisterCsiHandler(ansi.Command(0, '!', 'p'), func(_ ansi.Params) bool {
+		// x/vt does not implement DECSTR. Mirror xterm's input-mode and
+		// saved-register reset for replay without clearing screen or mouse
+		// state (unlike RIS). No synthetic writes inside a parser callback.
+		b.applicationCursor = false
+		b.applicationKeypad = false
+		b.bracketedPaste = false
+		i := 0
+		if emu.Emulator.IsAltScreen() {
+			i = 1
+		}
+		b.savedCursors[i].position.row, b.savedCursors[i].position.col = 0, 0
+		b.savedCursors[i].valid = true
+		return false
+	})
+	emu.Emulator.RegisterEscHandler('c', func() bool {
+		b.savedCursors[0].valid = false
+		b.savedCursors[1].valid = false
+		b.mainScreenSnapshot = nil
+		// Preserve lines scrolled before reset. x/vt keeps its scrollback,
+		// so sbSeen must stay synchronized rather than count those twice.
+		b.captureScrolledOffLocked()
+		return false
+	})
+	emu.Emulator.RegisterCsiHandler(ansi.Command('?', 0, 'h'), func(params ansi.Params) bool {
+		b.observeModePositionLocked()
+		for _, p := range params {
+			switch p.Param(0) {
+			case 1049, 1047:
+				if !emu.Emulator.IsAltScreen() {
+					b.captureScrolledOffLocked()
+					b.captureMainScreenSnapshot()
+				}
+				return false
 			}
-		},
-		HandleCsi: func(cmd ansi.Cmd, params ansi.Params) {
-			switch cmd.Final() {
-			case 's':
-				// SCOSC: CSI s, no private prefix, no parameters.
-				if cmd.Prefix() == 0 {
-					b.scanFound = true
-				}
-			case 'h', 'l':
-				if cmd.Prefix() != '?' {
-					return
-				}
-				set := cmd.Final() == 'h'
-				mode, _, _ := params.Param(0, 0)
-				switch mode {
-				case 1049, 1047, 47:
-					if set {
-						b.scanEnteredAltScreen = true
-					}
-				case 1000, 1002, 1003:
-					// Sticky across calls (unlike scanEnteredAltScreen):
-					// mutated directly here rather than staged through a
-					// return value, since Write already holds b.mu for
-					// scanWriteEvents' entire call. See
-					// mouseTrackingMode's doc comment.
-					if set {
-						b.mouseTrackingMode = mode
-					} else {
-						b.mouseTrackingMode = 0
-					}
-				case 1006:
-					b.mouseSGR = set
-				}
-			}
-		},
+		}
+		return false
+	})
+	emu.Emulator.SetCallbacks(vt.Callbacks{
+		EnableMode:  func(mode ansi.Mode) { b.observeModeLocked(mode, true) },
+		DisableMode: func(mode ansi.Mode) { b.observeModeLocked(mode, false) },
 	})
 	return b
 }
@@ -309,35 +320,8 @@ func (b *VTBuffer) Write(p []byte) (int, error) {
 		return len(p), nil
 	}
 	b.total += uint64(len(p))
-	savedCursor, enteredAltScreen := b.scanWriteEvents(p)
-	// Critical ordering: this check and the resulting snapshot capture MUST
-	// happen before b.emu.Emulator.Write below. Emulator.IsAltScreen() here
-	// still reflects the PRE-switch state for this chunk, since Write for
-	// this chunk hasn't run yet. If the emulator is already in alt-screen
-	// (a redundant/nested enter sequence, e.g. nested TUI calls), this is
-	// false and we correctly skip re-capturing.
-	if enteredAltScreen && !b.emu.Emulator.IsAltScreen() {
-		b.captureMainScreenSnapshot()
-	}
-	// Access the underlying Emulator directly: b.mu already excludes
-	// concurrent reads, so the SafeEmulator's own per-method lock is not
-	// needed here and calling the raw method avoids nested locking.
 	n, err := b.emu.Emulator.Write(p)
-	// Mirror anything this chunk scrolled off the top of the live grid into
-	// the pane's own history ring. Must run while b.mu is still held.
 	b.captureScrolledOffLocked()
-	if savedCursor {
-		// Read position directly from the underlying Emulator (not via the
-		// locking CursorPos() method) — we already hold b.mu, and Write has
-		// just applied p, so this reflects state as of the end of this
-		// chunk. A save sequence followed by further cursor movement within
-		// the SAME chunk is a rare edge case this shadow tracker does not
-		// attempt to resolve exactly; per the design, an imperfect or
-		// uncaught case is a no-regression, opportunistic-only gap.
-		pos := b.emu.Emulator.CursorPosition()
-		b.savedCursor.row, b.savedCursor.col = pos.Y, pos.X
-		b.savedCursorValid = true
-	}
 	return n, err
 }
 
@@ -377,12 +361,36 @@ func (b *VTBuffer) Replay() []byte {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	var saved *struct{ row, col int }
-	if b.savedCursorValid {
-		saved = &b.savedCursor
+	i := 0
+	if b.emu.Emulator.IsAltScreen() {
+		i = 1
 	}
-	// Pass the underlying *vt.Emulator: we hold b.mu.RLock(), so all state is
-	// stable for the duration of the call.
-	return serializeGrid(b.emu.Emulator, saved, b.mainScreenSnapshot, b.mouseTrackingMode, b.mouseSGR)
+	if b.savedCursors[i].valid {
+		saved = &b.savedCursors[i].position
+	}
+	main := b.mainScreenSnapshot
+	if i == 1 && main != nil {
+		// Read the register after every grouped mode parameter has run.
+		// Copy before appending: concurrent Replay calls share the snapshot.
+		main = append([]byte(nil), main...)
+		if reg := b.savedCursors[0]; reg.valid {
+			main = append(main, fmt.Sprintf(esc+"[%d;%dH"+esc+"7", reg.position.row+1, reg.position.col+1)...)
+		}
+		main = append(main, fmt.Sprintf(esc+"[%d;%dH", b.mainCursor.row+1, b.mainCursor.col+1)...)
+	}
+	out := serializeGrid(b.emu.Emulator, saved, main, b.mouseTrackingMode, b.mouseSGR, b.altScreenMode)
+	// Restore input modes last, after all screen and cursor reconstruction.
+	for _, mode := range []struct {
+		number int
+		set    bool
+	}{{1, b.applicationCursor}, {2004, b.bracketedPaste}, {66, b.applicationKeypad}} {
+		final := 'l'
+		if mode.set {
+			final = 'h'
+		}
+		out = append(out, fmt.Sprintf(esc+"[?%d%c", mode.number, final)...)
+	}
+	return out
 }
 
 // ReplayFrom ignores since and returns (b.Replay(), 0): VTBuffer serializes the
@@ -730,7 +738,7 @@ func (b *VTBuffer) ScrollbackPage(cursor *uint64, limit int) (lines []string, st
 // scrollback/history navigation instead of an actual mouse-wheel scroll.
 // Order relative to the alt-screen/primary-screen branches below does not
 // matter — DECSET mode changes produce no visible output of their own.
-func serializeGrid(emu *vt.Emulator, savedCursor *struct{ row, col int }, mainScreenSnapshot []byte, mouseMode int, mouseSGR bool) []byte {
+func serializeGrid(emu *vt.Emulator, savedCursor *struct{ row, col int }, mainScreenSnapshot []byte, mouseMode int, mouseSGR bool, altMode int) []byte {
 	var out []byte
 
 	switch mouseMode {
@@ -754,7 +762,10 @@ func serializeGrid(emu *vt.Emulator, savedCursor *struct{ row, col int }, mainSc
 		}
 		// Reconnecting into alt-screen mode: switch the fresh terminal into
 		// alt screen first, then paint the current grid.
-		out = append(out, esc+"[?1049h"...)
+		if altMode != 1047 {
+			altMode = 1049
+		}
+		out = append(out, fmt.Sprintf(esc+"[?%dh", altMode)...)
 		out = append(out, esc+"[2J"...)
 		out = append(out, esc+"[H"...)
 		out = append(out, strings.ReplaceAll(emu.Render(), "\n", "\r\n")...)

@@ -7,6 +7,7 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test:e2e": "node e2e/terminals.mjs",
+    "test:browser": "node e2e/browser-regressions.mjs",
     "test:appearance": "node --experimental-strip-types --test e2e/appearance.test.mjs"
   },
   "dependencies": {

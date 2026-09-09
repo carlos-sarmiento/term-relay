@@ -54,44 +54,7 @@ func run(args []string) error {
 		if err != nil {
 			return err
 		}
-		if *state != "" {
-			if err := s.Restore(*state); err != nil {
-				return err
-			}
-		}
-		// A daemon restart ends processes. A web server restart does not.
-		writerCtx, writerCancel := context.WithCancel(ctx)
-		writerDone := make(chan struct{})
-		defer func() {
-			writerCancel()
-			<-writerDone
-			if *state != "" {
-				if err := s.Save(*state); err != nil {
-					fmt.Fprintln(os.Stderr, "snapshot:", err)
-				}
-			}
-			s.ClosePanes()
-		}()
-		if *state != "" {
-			go func() {
-				defer close(writerDone)
-				t := time.NewTicker(30 * time.Second)
-				defer t.Stop()
-				for {
-					select {
-					case <-writerCtx.Done():
-						return
-					case <-t.C:
-						if err := s.Save(*state); err != nil {
-							fmt.Fprintln(os.Stderr, "snapshot:", err)
-						}
-					}
-				}
-			}()
-		} else {
-			close(writerDone)
-		}
-		return s.ListenAndServe(ctx)
+		return s.ListenAndServeRecovery(ctx, *state)
 	case "serve":
 		path := flags.String("config", "", "Term Relay TOML configuration (required)")
 		devNoAuth := flags.Bool("dev-no-auth", false, "development only: disable proxy authentication")

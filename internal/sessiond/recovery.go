@@ -37,14 +37,16 @@ func (s *Server) Save(path string) error {
 	for _, ws := range s.reg.snapshotView() {
 		w := recoveryWorkspace{Name: ws.Name, Theme: ws.Theme, Layouts: ws.Layout}
 		for _, p := range ws.Panes {
-			info := p.Info()
+			// Capture the title and its ownership in the same pane snapshot.
+			p.mu.Lock()
+			cols, rows, title, explicit := p.cols, p.rows, p.Title, p.titleExplicit
+			p.mu.Unlock()
 			cwd, _, _ := foregroundCwdArgv(p.activitySnapshot().pid)
 			name := ""
-			explicit := p.TitleExplicit()
 			if explicit {
-				name = info.Title
+				name = title
 			}
-			w.Panes = append(w.Panes, recoveryPane{Title: name, TitleExplicit: explicit, Cwd: cwd, Cols: info.Cols, Rows: info.Rows})
+			w.Panes = append(w.Panes, recoveryPane{Title: name, TitleExplicit: explicit, Cwd: cwd, Cols: cols, Rows: rows})
 		}
 		state.Workspaces = append(state.Workspaces, w)
 	}
@@ -139,7 +141,7 @@ func (s *Server) restoreShells() error {
 				theme = ws.Theme
 			}
 			p, err := newPane(localID, nil, saved.Cols, saved.Rows, nil, nil,
-				func(n, code int, ms int64) { <-ready; s.handlePaneExit(id, n, code, ms) }, nil, saved.Cwd,
+				func(n, code int, ms int64) { <-ready; s.handlePaneExit(id, n, code, ms) }, s.promptCallback(id, ready), saved.Cwd,
 				theme,
 				func(data []byte, commit func()) { <-ready; s.publishOutput(id, localID, data, commit) })
 			if err != nil {

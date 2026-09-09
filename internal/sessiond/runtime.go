@@ -66,10 +66,18 @@ func (s *Server) publishOutput(wsID string, id int, data []byte, commit func()) 
 
 func (s *Server) ClosePanes() {
 	s.opMu.Lock()
-	defer s.opMu.Unlock()
+	var panes []*Pane
 	for _, ws := range s.reg.snapshotView() {
 		for _, p := range ws.Panes {
 			p.Close()
+			panes = append(panes, p)
+		}
+	}
+	// readLoop callbacks can acquire opMu; never wait while holding it.
+	s.opMu.Unlock()
+	for _, p := range panes {
+		if p.readDone != nil {
+			<-p.readDone
 		}
 	}
 }

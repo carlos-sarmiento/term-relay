@@ -15,7 +15,7 @@ interface Message extends Partial<PaneInfo> {
   panes?: PaneInfo[]; layout?: string; theme?: Appearance['theme']; error?: string; targetKind?: string; ticket?: string;
   closeStatus?: string; busyCount?: number; unknownCount?: number;
 }
-interface Pane { info: PaneInfo; root: HTMLElement; host: HTMLElement; term: Terminal; fit: FitAddon; search: SearchAddon; replay: number; pending: number; observer: ResizeObserver }
+interface Pane { info: PaneInfo; root: HTMLElement; host: HTMLElement; term: Terminal; fit: FitAddon; search: SearchAddon; replay: number; replayParsing: number; pending: number; observer: ResizeObserver; disposeRendering: () => void }
 interface LocalFontData { family: string; fullName: string; style: string }
 declare global { interface Window { queryLocalFonts?: () => Promise<LocalFontData[]> } }
 const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -51,21 +51,36 @@ function updateControls() {
   el<HTMLSelectElement>('layout').disabled = !online() || !attached;
 }
 function connect() {
+  const previous = socket; socket = undefined;
+  previous?.close();
+  requested = ''; wsAttached = false; ownSize.clear();
+  for (const p of pending.values()) { clearTimeout(p.timer); p.reject(new Error('Connection replaced')); } pending.clear();
   clearTimeout(reconnectTimer); status('Connecting…', 'offline');
   el('reconnect').hidden = true; el('sign-in').hidden = true;
   const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
   socket = ws; ws.binaryType = 'arraybuffer';
-  ws.onopen = () => { retry = 0; status('Connected', 'online'); action(() => request({type:'list-workspaces'}))(); };
+  ws.onopen = () => { if (ws !== socket) return; retry = 0; status('Connected', 'online'); action(() => request({type:'list-workspaces'}))(); };
   ws.onmessage = event => {
     if (ws !== socket) return;
     if (event.data instanceof ArrayBuffer) {
       const data = new Uint8Array(event.data); if (data.length < 4) return;
       const pane = panes.get(new DataView(event.data).getUint32(0, true)); if (!pane) return;
-      const body = data.subarray(4); pane.replay = Math.max(0, pane.replay - body.length); pane.pending++;
-      pane.term.write(body, () => { pane.pending--; }); return;
+      const body = data.subarray(4), replayBytes = Math.min(pane.replay, body.length);
+      pane.replay -= replayBytes;
+      if (replayBytes) {
+        pane.replayParsing++; pane.pending++;
+        pane.term.write(body.subarray(0, replayBytes), () => { pane.replayParsing--; pane.pending--; });
+      }
+      if (replayBytes < body.length) { pane.pending++; pane.term.write(body.subarray(replayBytes), () => { pane.pending--; }); }
+      return;
     }
     let m: Message; try { m = JSON.parse(event.data); } catch { return; }
-    receive(m);
+    try { receive(m); } catch (error) {
+      notice(`Could not initialize terminal: ${String(error)}`);
+      const p = m.cid ? pending.get(m.cid) : undefined;
+      if (p) { pending.delete(m.cid!); clearTimeout(p.timer); p.reject(error instanceof Error ? error : new Error(String(error))); }
+      return;
+    }
     if (m.cid && pending.has(m.cid)) { const p = pending.get(m.cid)!; pending.delete(m.cid); clearTimeout(p.timer); m.type === 'error' ? p.reject(new Error(m.error || 'Request failed')) : p.resolve(m); }
   };
   ws.onclose = () => {
@@ -136,19 +151,21 @@ let wsAttached = false, destroyingWorkspaces = false;
 let contextPaneId = 0;
 async function attach(id: string, query?: string) {
   if (requested) return;
+  const connection = socket;
   requested = id;
   try {
     await request({type:'attach', workspaceId:id});
+    if (connection !== socket) return;
     const workspace = workspaces.find(w => w.workspaceId === id);
     const url = new URL(location.href); url.searchParams.set('workspace', query || (workspace ? workspaceQuery(workspace) : 'default'));
     history.replaceState(null, '', url);
-  } catch (e) { requested = ''; throw e; }
+  } catch (e) { if (connection === socket) requested = ''; throw e; }
 }
 function workspaceQuery(workspace: Workspace) {
   return workspace.name?.trim() || 'default';
 }
 function paneName(p: PaneInfo) { return p.title || `Terminal ${p.paneId}`; }
-function button(text: string, fn: () => void, title = text) { const b = document.createElement('button'); b.textContent = text; b.title = title; b.addEventListener('click', fn); return b; }
+function button(text: string, fn: () => void, title = text) { const b = document.createElement('button'); b.type = 'button'; b.textContent = text; b.title = title; b.addEventListener('click', fn); return b; }
 function hideTabMenu() { el('tab-context-menu').hidden = true; contextPaneId = 0; }
 function showTabMenu(event: MouseEvent, paneId: number) {
   event.preventDefault(); event.stopPropagation(); contextPaneId = paneId;
@@ -227,7 +244,9 @@ function base64(data: Uint8Array) {
   return btoa(binary);
 }
 async function pasteClipboard() {
-  if (!active) return;
+  const target = panes.get(active), connection = socket;
+  if (!target) return;
+  const valid = () => panes.get(target.info.paneId) === target && socket === connection;
   if (navigator.clipboard.read) {
     const items = await navigator.clipboard.read();
     for (const item of items) {
@@ -235,12 +254,12 @@ async function pasteClipboard() {
       if (!type) continue;
       const bytes = new Uint8Array(await (await item.getType(type)).arrayBuffer());
       const encoded = base64(bytes);
-      input(active, encoder.encode(`\x1b]1337;File=inline=1;preserveAspectRatio=1;size=${bytes.length}:${encoded}\x07`));
+      if (valid()) input(target.info.paneId, encoder.encode(`\x1b]1337;File=inline=1;preserveAspectRatio=1;size=${bytes.length}:${encoded}\x07`));
       return;
     }
   }
   const text = await navigator.clipboard.readText();
-  if (text) input(active, encoder.encode(text));
+  if (text && valid()) target.term.paste(text);
 }
 function addPane(info: PaneInfo) {
   if (panes.has(info.paneId)) return;
@@ -248,13 +267,23 @@ function addPane(info: PaneInfo) {
   root.setAttribute('aria-label',paneName(info));
   const label=document.createElement('span'); label.className='pane-label'; label.textContent=paneName(info); label.title=paneName(info);
   const host=document.createElement('div'); host.className='terminal-host'; root.append(label,host); el('panes').append(root);
-  const term = new Terminal({cols:info.cols||80,rows:info.rows||24,fontSize:appearance.size,fontFamily:fontFamily(appearance.font),cursorBlink:false,scrollback:5000,allowProposedApi:false,theme:themes[appearance.theme]});
+  const term = new Terminal({cols:info.cols||80,rows:info.rows||24,fontSize:appearance.size,fontFamily:fontFamily(appearance.font),cursorBlink:false,scrollback:5000,allowProposedApi:true,theme:themes[appearance.theme]});
+  try {
   const fit = new FitAddon(); term.loadAddon(fit);
   const unicode = new Unicode11Addon(); term.loadAddon(unicode);
+  term.unicode.activeVersion = '11';
   const search = new SearchAddon(); term.loadAddon(search);
   term.loadAddon(new WebLinksAddon((event, uri) => { if (event.button === 0) window.open(uri, '_blank', 'noopener,noreferrer'); }));
-  term.loadAddon(new ImageAddon({pixelLimit:16_777_216,storageLimit:64}));
-  try { term.loadAddon(new WebglAddon()); } catch { /* Canvas rendering remains available without WebGL. */ }
+  term.open(host);
+  const optionalAddon = (addon: import('@xterm/xterm').ITerminalAddon) => {
+    try { term.loadAddon(addon); } catch (error) { addon.dispose(); console.warn('Optional terminal renderer unavailable', error); }
+  };
+  optionalAddon(new ImageAddon({pixelLimit:16_777_216,storageLimit:64}));
+  let webgl: WebglAddon | undefined, contextLoss: { dispose: () => void } | undefined;
+  const disposeRendering = () => { contextLoss?.dispose(); contextLoss = undefined; const addon = webgl; webgl = undefined; addon?.dispose(); };
+  try {
+    webgl = new WebglAddon(); contextLoss = webgl.onContextLoss(disposeRendering); term.loadAddon(webgl);
+  } catch (error) { disposeRendering(); console.warn('WebGL unavailable; using default renderer', error); }
   term.attachCustomKeyEventHandler(event => {
     if (event.type === 'keydown' && event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey) {
       input(info.paneId, encoder.encode('\x1b[13;2u'));
@@ -268,19 +297,20 @@ function addPane(info: PaneInfo) {
   for (const prefix of ['', '?']) term.parser.registerCsiHandler({prefix,final:'n'},()=>true);
   for (const prefix of ['', '?']) term.parser.registerCsiHandler({prefix,intermediates:'$',final:'p'},()=>true);
   term.parser.registerCsiHandler({prefix:'?',final:'u'},()=>true);
+  term.parser.registerCsiHandler({prefix:'?',final:'S'},()=>true);
   term.parser.registerCsiHandler({final:'t'},params=>[14,16,18,19,20,21].includes(Number(params[0])));
   for (const id of [10,11,12]) term.parser.registerOscHandler(id,data=>data.includes('?'));
   term.parser.registerOscHandler(52,()=>true);
   term.parser.registerDcsHandler({intermediates:'$',final:'q'},()=>true);
   term.parser.registerDcsHandler({intermediates:'+',final:'q'},()=>true);
-  term.open(host);
-  const p: Pane={info,root,host,term,fit,search,replay:info.totalSeq||0,pending:0,observer:new ResizeObserver(()=>{if(ownSize.has(info.paneId)) fitPane(info.paneId,false);})};
+  const p: Pane={info,root,host,term,fit,search,replay:info.totalSeq||0,replayParsing:0,pending:0,disposeRendering,observer:new ResizeObserver(()=>{if(ownSize.has(info.paneId)) fitPane(info.paneId,false);})};
   panes.set(info.paneId,p); p.observer.observe(host);
   host.addEventListener('pointerdown',()=>activate(info.paneId,false));
-  term.onData(data=>{if(p.replay===0) input(info.paneId,encoder.encode(data));});
-  term.onBinary(data=>{if(p.replay===0) input(info.paneId,Uint8Array.from(data,c=>c.charCodeAt(0)&255));});
+  term.onData(data=>{if(panes.get(info.paneId)===p && p.replay===0 && p.replayParsing===0) input(info.paneId,encoder.encode(data));});
+  term.onBinary(data=>{if(panes.get(info.paneId)===p && p.replay===0 && p.replayParsing===0) input(info.paneId,Uint8Array.from(data,c=>c.charCodeAt(0)&255));});
+  } catch (error) { term.dispose(); root.remove(); throw error; }
 }
-function removePane(id: number) { const p=panes.get(id); if(p){p.observer.disconnect();p.term.dispose();p.root.remove();panes.delete(id);ownSize.delete(id);} }
+function removePane(id: number) { const p=panes.get(id); if(p){p.observer.disconnect();p.disposeRendering();p.term.dispose();p.root.remove();panes.delete(id);ownSize.delete(id);} }
 function disposePanes() { for(const id of panes.keys()) removePane(id); }
 function ask(title: string, description: string, value?: string): Promise<string|null> {
   const dialog=el<HTMLDialogElement>('dialog'), field=el<HTMLInputElement>('dialog-input');
@@ -332,6 +362,9 @@ mobile.addEventListener('change',renderPanes);
 window.addEventListener('resize',()=>{for(const id of ownSize) fitPane(id,false);});
 window.addEventListener('focus',()=>{if(active&&online()&&wsAttached)fitPane(active,true);});
 window.addEventListener('keydown', event => {
+  const pane = panes.get(active), target = event.target;
+  if (document.querySelector('dialog[open]') || !(target instanceof HTMLElement) || !pane?.host.contains(target)) return;
+  if (!target.classList.contains('xterm-helper-textarea') && (target.isContentEditable || target.closest('input,textarea,select'))) return;
   const ctrlCopy = event.ctrlKey && event.shiftKey && event.code === 'KeyC';
   if (!event.metaKey && !ctrlCopy) return;
   const terminal = panes.get(active)?.term;
@@ -347,7 +380,7 @@ window.addEventListener('keydown', event => {
   }
   if (event.code === 'KeyF') {
     event.preventDefault(); event.stopImmediatePropagation();
-    void (async () => { const query=await ask('Search terminal','Find text in the active terminal.'); if (query) panes.get(active)?.search.findNext(query); })().catch(error => notice(String(error.message ?? error)));
+    void (async () => { const query=await ask('Search terminal','Find text in the active terminal.', ''); if (query && panes.get(pane.info.paneId) === pane) pane.search.findNext(query); })().catch(error => notice(String(error.message ?? error)));
     return;
   }
   if (event.code === 'KeyR' && event.shiftKey) {

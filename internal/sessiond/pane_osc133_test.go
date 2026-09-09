@@ -1,6 +1,8 @@
 package sessiond
 
 import (
+	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -93,5 +95,68 @@ func TestScanOSC133(t *testing.T) {
 				t.Errorf("scanOSC133(%q) code=%d, want %d", tt.data, code, tt.wantCode)
 			}
 		})
+	}
+}
+
+func TestOSC133Streaming(t *testing.T) {
+	input := "text\x1b]133;D;1\x07\x1b]133;D\x1b\\" +
+		"\x1b]133;D;bad\x07\x1b]133;Done\x07\x1b]133;D;\x07" +
+		"\x1b]133;D;" + strings.Repeat("9", 10000) + "\x07" +
+		"\x1b]unterminated\x1b]133;D;2\x1b\\\x1b]133;D;3\x07"
+	// Every two-chunk split includes splits in the prefix, payload and ST.
+	for split := 0; split <= len(input); split++ {
+		var p osc133Parser
+		var got []int
+		emit := func(code int) { got = append(got, code) }
+		p.feed([]byte(input[:split]), emit)
+		p.feed([]byte(input[split:]), emit)
+		if !reflect.DeepEqual(got, []int{1, 0, 2, 3}) {
+			t.Fatalf("split %d: %v", split, got)
+		}
+		if p.n > len(p.payload) {
+			t.Fatal("unbounded payload")
+		}
+	}
+	var p osc133Parser
+	var got []int
+	for i := range input {
+		p.feed([]byte{input[i]}, func(code int) { got = append(got, code) })
+	}
+	if !reflect.DeepEqual(got, []int{1, 0, 2, 3}) {
+		t.Fatal(got)
+	}
+}
+
+func TestOSC133CallbackAfterCommit(t *testing.T) {
+	committed := make(chan struct{})
+	observed := make(chan int, 2)
+	p, err := NewPane(1, []string{"/bin/sh", "-c", "printf '\\033]133;D;2\\007\\033]133;D;3\\007'"}, 80, 24,
+		nil, nil, nil, func(_ int, m *Message) {
+			select {
+			case <-committed:
+			default:
+				t.Error("prompt before output commit")
+			}
+			observed <- m.ExitCode
+		}, "", func(data []byte, commit func()) {
+			commit()
+			select {
+			case <-committed:
+			default:
+				close(committed)
+			}
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	<-p.readDone
+	close(observed)
+	var got []int
+	for code := range observed {
+		got = append(got, code)
+	}
+	if !reflect.DeepEqual(got, []int{2, 3}) {
+		t.Fatal(got)
 	}
 }
