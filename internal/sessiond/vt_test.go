@@ -97,6 +97,34 @@ func TestVTBufferResize(t *testing.T) {
 	}
 }
 
+// TestVTBufferRejectsStaleMargins reproduces the x/vt panic seen in the live
+// daemon. A terminal application can redraw for its previous width immediately
+// after a shrink, setting a right margin one column past the current buffer.
+// The next scroll must clamp that stale margin instead of indexing past the
+// grid and crashing the whole daemon.
+func TestVTBufferRejectsStaleMargins(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+	}{
+		{name: "scroll up", input: "\x1b[?69h\x1b[1;63s\x1b[S"},
+		{name: "reverse index", input: "\x1b[?69h\x1b[1;63s\x1b[H\x1bM"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			b := NewVTBuffer(80, 24)
+			b.Resize(62, 24)
+			if _, err := b.Write([]byte(tc.input)); err != nil {
+				t.Fatalf("Write stale margin and scroll: %v", err)
+			}
+			if _, err := b.Write([]byte("still-alive")); err != nil {
+				t.Fatalf("Write after clamped scroll: %v", err)
+			}
+		})
+	}
+}
+
 // TestVTBufferScrollbackRoundTrip writes enough lines to push early content
 // into the emulator's scrollback, calls Replay, feeds the replay into a fresh
 // emulator, and asserts that the earliest line (which has scrolled off the

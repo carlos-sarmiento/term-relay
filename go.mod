@@ -13,6 +13,10 @@ require (
 	golang.org/x/sys v0.41.0
 )
 
+// Temporary replacement for charmbracelet/x#954. Remove this when the
+// upstream margin-bounds fix is available in github.com/charmbracelet/x/vt.
+replace github.com/charmbracelet/x/vt => github.com/trentkm/x/vt v0.0.0-20260820002401-ae9d7dca09ce
+
 require (
 	github.com/charmbracelet/colorprofile v0.4.2 // indirect
 	github.com/charmbracelet/ultraviolet v0.0.0-20260303162955-0b88c25f3fff // indirect
