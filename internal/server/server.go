@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,23 +29,24 @@ type Config struct {
 	DevOrigins      []string `toml:"dev_origins"`
 	TrustedProxyIPs []string `toml:"trusted_proxy_ips"`
 	AllowedUsers    []string `toml:"allowed_users"`
+	// Exact SHA-256 fingerprints of client-certificate DER passed by the
+	// trusted TLS proxy in X-Forwarded-Tls-Client-Cert.
+	AllowedClientCertificateSHA256 []string `toml:"allowed_client_certificate_sha256"`
 	// Optional defense in depth: Traefik overwrites X-Term-Relay-Proxy-Token.
 	ProxyTokenFile string `toml:"proxy_token_file"`
 	DevNoAuth      bool   `toml:"dev_no_auth"`
 	SessionSocket  string `toml:"session_socket"`
-	// Force fresh forward-auth checks for long-lived WebSockets. This is not
-	// instantaneous IdP revocation; an existing socket lasts at most this long.
-	MaxConnectionMinutes int `toml:"max_connection_minutes"`
 }
 
 type Server struct {
-	cfg        Config
-	origin     *url.URL
-	peers      map[netip.Addr]bool
-	users      map[string]bool
-	proxyToken []byte
-	files      http.Handler
-	dial       func(context.Context) (net.Conn, error)
+	cfg         Config
+	origin      *url.URL
+	peers       map[netip.Addr]bool
+	users       map[string]bool
+	clientCerts map[[sha256.Size]byte]bool
+	proxyToken  []byte
+	files       http.Handler
+	dial        func(context.Context) (net.Conn, error)
 }
 
 func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
@@ -64,19 +67,13 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && (ip.IsLoopback() || cfg.DevNoAuth)) {
 		return nil, errors.New("public_origin must use HTTPS")
 	}
-	if !cfg.DevNoAuth && (len(cfg.TrustedProxyIPs) == 0 || len(cfg.AllowedUsers) == 0) || cfg.SessionSocket == "" {
-		return nil, errors.New("trusted_proxy_ips, allowed_users and session_socket are required")
-	}
-	if cfg.MaxConnectionMinutes == 0 {
-		cfg.MaxConnectionMinutes = 15
-	}
-	if cfg.MaxConnectionMinutes < 1 || cfg.MaxConnectionMinutes > 60 {
-		return nil, errors.New("max_connection_minutes must be between 1 and 60")
+	if !cfg.DevNoAuth && (len(cfg.TrustedProxyIPs) == 0 || len(cfg.AllowedUsers) == 0 || len(cfg.AllowedClientCertificateSHA256) == 0) || cfg.SessionSocket == "" {
+		return nil, errors.New("trusted_proxy_ips, allowed_users, allowed_client_certificate_sha256 and session_socket are required")
 	}
 	if cfg.ProxyTokenFile != "" && len(proxyToken) < 32 {
 		return nil, errors.New("proxy token must contain at least 32 bytes")
 	}
-	s := &Server{cfg: cfg, origin: u, peers: map[netip.Addr]bool{}, users: map[string]bool{}, proxyToken: proxyToken, files: http.FileServer(http.FS(assets))}
+	s := &Server{cfg: cfg, origin: u, peers: map[netip.Addr]bool{}, users: map[string]bool{}, clientCerts: map[[sha256.Size]byte]bool{}, proxyToken: proxyToken, files: http.FileServer(http.FS(assets))}
 	for _, v := range cfg.TrustedProxyIPs {
 		addr, err := netip.ParseAddr(v)
 		if err != nil || addr.IsUnspecified() {
@@ -89,6 +86,15 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 			return nil, errors.New("allowed_users must contain exact nonempty identities")
 		}
 		s.users[v] = true
+	}
+	for _, v := range cfg.AllowedClientCertificateSHA256 {
+		decoded, err := hex.DecodeString(strings.ReplaceAll(v, ":", ""))
+		if err != nil || len(decoded) != sha256.Size {
+			return nil, fmt.Errorf("invalid client certificate SHA-256 fingerprint %q", v)
+		}
+		var fingerprint [sha256.Size]byte
+		copy(fingerprint[:], decoded)
+		s.clientCerts[fingerprint] = true
 	}
 	s.dial = func(ctx context.Context) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", cfg.SessionSocket)
@@ -114,6 +120,11 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		peer, err := netip.ParseAddrPort(r.RemoteAddr)
 		if err != nil || !s.peers[peer.Addr().Unmap()] {
 			http.Error(w, "untrusted proxy", http.StatusForbidden)
+			return
+		}
+		certificates := r.Header.Values("X-Forwarded-Tls-Client-Cert")
+		if len(certificates) != 1 || !s.allowedClientCertificate(certificates[0]) {
+			http.Error(w, "unauthorized client certificate", http.StatusForbidden)
 			return
 		}
 	}
@@ -161,6 +172,15 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func (s *Server) allowedClientCertificate(value string) bool {
+	leaf, _, _ := strings.Cut(value, ",")
+	der, err := base64.StdEncoding.Strict().DecodeString(leaf)
+	if err != nil || len(der) == 0 {
+		return false
+	}
+	return s.clientCerts[sha256.Sum256(der)]
+}
+
 func (s *Server) allowedOrigin(origin string) bool {
 	if origin == s.cfg.PublicOrigin {
 		return true
@@ -178,7 +198,7 @@ func (s *Server) allowedOrigin(origin string) bool {
 // Every browser has one daemon connection. Disconnecting a browser closes only
 // that subscription; the independent session daemon continues owning the PTYs.
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(s.cfg.MaxConnectionMinutes)*time.Minute)
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	daemon, err := s.dial(ctx)
 	if err != nil {

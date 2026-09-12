@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -17,8 +20,12 @@ import (
 	"term-relay/internal/sessiond"
 )
 
+var testClientCertificateDER = []byte("term-relay test client certificate")
+var testClientCertificateHeader = base64.StdEncoding.EncodeToString(testClientCertificateDER)
+
 func testConfig() Config {
-	return Config{PublicOrigin: "https://terminal.example.test", TrustedProxyIPs: []string{"192.0.2.2"}, AllowedUsers: []string{"owner@example.test"}, SessionSocket: "/nonexistent"}
+	fingerprint := sha256.Sum256(testClientCertificateDER)
+	return Config{PublicOrigin: "https://terminal.example.test", TrustedProxyIPs: []string{"192.0.2.2"}, AllowedUsers: []string{"owner@example.test"}, AllowedClientCertificateSHA256: []string{hex.EncodeToString(fingerprint[:])}, SessionSocket: "/nonexistent"}
 }
 
 func TestDebugOriginsExactAndDevelopmentOnly(t *testing.T) {
@@ -32,6 +39,7 @@ func TestDebugOriginsExactAndDevelopmentOnly(t *testing.T) {
 			r.Host = "terminal.example.test"
 			r.RemoteAddr = "192.0.2.2:1234"
 			r.Header.Set("X-Forwarded-User", "owner@example.test")
+			r.Header.Set("X-Forwarded-Tls-Client-Cert", testClientCertificateHeader)
 			r.Header.Set("Origin", origin)
 			w := httptest.NewRecorder()
 			s.ServeHTTP(w, r)
@@ -85,6 +93,7 @@ func TestProxyBoundary(t *testing.T) {
 			r.RemoteAddr = tc.peer
 			r.Host = tc.host
 			r.Header.Set("X-Forwarded-User", tc.user)
+			r.Header.Set("X-Forwarded-Tls-Client-Cert", testClientCertificateHeader)
 			r.Header.Set("X-Forwarded-For", "192.0.2.2")
 			r.Header.Set("Origin", tc.origin)
 			w := httptest.NewRecorder()
@@ -105,8 +114,37 @@ func TestProxyBoundary(t *testing.T) {
 	}
 }
 
+func TestClientCertificateBoundary(t *testing.T) {
+	s := testServer(t, testConfig())
+	for _, tc := range []struct {
+		name   string
+		values []string
+		status int
+	}{
+		{"exact leaf", []string{testClientCertificateHeader}, 200},
+		{"exact leaf with chain", []string{testClientCertificateHeader + "," + base64.StdEncoding.EncodeToString([]byte("issuer"))}, 200},
+		{"missing", nil, 403},
+		{"different leaf", []string{base64.StdEncoding.EncodeToString([]byte("different certificate"))}, 403},
+		{"malformed", []string{"not base64"}, 403},
+		{"duplicate headers", []string{testClientCertificateHeader, testClientCertificateHeader}, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest("GET", "/", nil)
+			r.RemoteAddr = "192.0.2.2:1234"
+			r.Host = "terminal.example.test"
+			r.Header.Set("X-Forwarded-User", "owner@example.test")
+			r.Header["X-Forwarded-Tls-Client-Cert"] = tc.values
+			w := httptest.NewRecorder()
+			s.ServeHTTP(w, r)
+			if w.Code != tc.status {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
 func TestInvalidConfigurationFailsClosed(t *testing.T) {
-	for _, mutate := range []func(*Config){func(c *Config) { c.TrustedProxyIPs = nil }, func(c *Config) { c.AllowedUsers = nil }, func(c *Config) { c.PublicOrigin = "http://terminal.example.test" }, func(c *Config) { c.PublicOrigin = "https://terminal.example.test/path" }, func(c *Config) { c.TrustedProxyIPs = []string{"192.0.2.0/24"} }, func(c *Config) { c.ProxyTokenFile = "secret" }} {
+	for _, mutate := range []func(*Config){func(c *Config) { c.TrustedProxyIPs = nil }, func(c *Config) { c.AllowedUsers = nil }, func(c *Config) { c.AllowedClientCertificateSHA256 = nil }, func(c *Config) { c.AllowedClientCertificateSHA256 = []string{"invalid"} }, func(c *Config) { c.PublicOrigin = "http://terminal.example.test" }, func(c *Config) { c.PublicOrigin = "https://terminal.example.test/path" }, func(c *Config) { c.TrustedProxyIPs = []string{"192.0.2.0/24"} }, func(c *Config) { c.ProxyTokenFile = "secret" }} {
 		c := testConfig()
 		mutate(&c)
 		if _, err := New(c, fstest.MapFS{}, nil); err == nil {
@@ -123,6 +161,7 @@ func TestRejectSpoofedIdentityAndMissingProxyToken(t *testing.T) {
 	r.RemoteAddr = "192.0.2.2:123"
 	r.Header.Add("X-Forwarded-User", "owner@example.test")
 	r.Header.Add("X-Forwarded-User", "attacker@example.test")
+	r.Header.Set("X-Forwarded-Tls-Client-Cert", testClientCertificateHeader)
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
 	if w.Code != 403 {
@@ -221,7 +260,7 @@ func TestTwoBrowsersShareShellAndReconnect(t *testing.T) {
 	defer httpSrv.Close()
 	dial := func() *websocket.Conn {
 		t.Helper()
-		headers := http.Header{"Origin": []string{cfg.PublicOrigin}, "X-Forwarded-User": []string{"owner@example.test"}}
+		headers := http.Header{"Origin": []string{cfg.PublicOrigin}, "X-Forwarded-User": []string{"owner@example.test"}, "X-Forwarded-Tls-Client-Cert": []string{testClientCertificateHeader}}
 		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpSrv.URL, "http")+"/ws", &websocket.DialOptions{HTTPHeader: headers, Host: s.origin.Host})
 		if err != nil {
 			t.Fatal(err)

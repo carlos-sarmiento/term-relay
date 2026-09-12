@@ -49,9 +49,12 @@ be supplied before deployment. No new OS account is needed.
 
 Term Relay validates the direct TCP peer using `RemoteAddr`. It never obtains
 that identity from `X-Forwarded-For`, `X-Real-IP` or arbitrary proxy headers.
-It then requires an exact allowed `X-Forwarded-User` and configured Host.
-Traefik's forward-auth middleware must overwrite client-supplied identity headers
-with its authentication response. A router that omits this middleware breaks
+It then requires an exact allowed `X-Forwarded-User`, client-certificate SHA-256
+fingerprint, and configured Host. Traefik must require and verify the browser
+client certificate, and its `passTLSClientCert` middleware must overwrite
+`X-Forwarded-Tls-Client-Cert` with the certificate from the TLS connection. The
+forward-auth middleware must likewise overwrite client-supplied identity headers
+with its authentication response. A router that omits either middleware breaks
 that trust boundary, even if the application still sees a trusted proxy IP.
 
 For additional protection, configure `proxy_token_file` and make Traefik
@@ -64,10 +67,11 @@ exact `public_origin` is accepted; missing, `null`, cross-site and sibling-domai
 Origins are rejected. The UI has no state-changing HTTP API. Static content and
 API responses use `Cache-Control: no-store`; there is no service worker.
 
-The maximum accepted WebSocket lifetime defaults to 15 minutes and can be set
-between 1 and 60. On expiry the UI reconnects through forward-auth and replays
-the current terminal. This bounds how long a socket can bypass another auth
-check; the actual login/revocation policy belongs to the forward-auth service.
+Healthy WebSockets have no application-imposed lifetime limit. Ping/pong checks
+detect broken connections, and the UI reconnects through forward-auth and
+replays the current terminal after genuine transport or service interruptions.
+The actual login and revocation policy belongs to the forward-auth service;
+ending an identity-provider session does not terminate an established socket.
 
 For isolated browser development the server also accepts an HTTP loopback
 `public_origin`, while retaining all proxy, identity and Origin checks. There is

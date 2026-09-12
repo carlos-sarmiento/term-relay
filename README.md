@@ -91,9 +91,11 @@ build a checkout instead of using `go install ...@version`.
 
 See [deployment/README.md](deployment/README.md). Authentication uses a Traefik
 `forward-auth@file` forward-auth middleware. Traefik performs
-login through a forward-auth service. Term Relay only
-accepts requests from explicitly configured proxy IPs, with an explicitly
-allowed `X-Forwarded-User` identity and the configured Host.
+login through a forward-auth service and passes its
+verified TLS client certificate to Term Relay. Term Relay only accepts requests
+from explicitly configured proxy IPs, with an explicitly allowed
+`X-Forwarded-User`, exact client-certificate SHA-256 fingerprint, and configured
+Host.
 
 Configure [deployment/term-relay.example.toml](deployment/term-relay.example.toml),
 then run two independent processes as an unprivileged user:
@@ -116,10 +118,11 @@ no `--no-auth`, localhost exemption or direct-login route. The backend must only
 be reachable through the configured Traefik path; use a firewall and an exact
 proxy address. An optional proxy-injected secret provides another check.
 
-WebSockets require the exact configured Origin and are renewed every 15 minutes
-by default, causing a new Traefik forward-auth check without restarting shells.
-Revocation depends on the forward-auth service's session policy; removing an IdP
-session is not guaranteed to immediately close an already accepted WebSocket.
+WebSockets require the exact configured Origin. Healthy connections have no
+application-imposed lifetime limit; ping/pong checks detect broken connections,
+and the UI reconnects after genuine transport or service interruptions without
+restarting shells. Revocation depends on the forward-auth service's session
+policy; removing an IdP session does not close an already accepted WebSocket.
 Closing the browser tab detaches it; it does not log out of the identity provider.
 
 Browser terminal output cannot read or write the clipboard. Normal browser
