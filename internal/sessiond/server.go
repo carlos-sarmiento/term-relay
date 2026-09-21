@@ -23,12 +23,15 @@ const (
 // dispatches frozen-protocol requests, and fans out replay-before-live data on
 // attach.
 type Server struct {
-	started  atomic.Bool
-	opMu     sync.Mutex // operations and prompt title mutation/broadcast; acquired before registry/pane/mu locks
-	saveMu   sync.Mutex
-	recovery *recoveryState
-	reg      *Registry
-	socket   string
+	uploadDir   string
+	uploadBytes int64
+	uploadCount int
+	started     atomic.Bool
+	opMu        sync.Mutex // operations and prompt title mutation/broadcast; acquired before registry/pane/mu locks
+	saveMu      sync.Mutex
+	recovery    *recoveryState
+	reg         *Registry
+	socket      string
 
 	mu    sync.Mutex
 	subs  map[string]map[*conn]bool // workspaceId -> set of attached connections
@@ -73,6 +76,11 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 // ListenAndServeRecovery owns recovery loading, periodic/final saves and pane
 // cleanup under the socket lock. A competing daemon has no recovery side effects.
 func (s *Server) ListenAndServeRecovery(ctx context.Context, statePath string) (result error) {
+	defer func() {
+		if s.uploadDir != "" {
+			_ = os.RemoveAll(s.uploadDir)
+		}
+	}()
 	dir := filepath.Dir(s.socket)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -384,6 +392,7 @@ type conn struct {
 	// it is guarded by Server.mu, because the preview ticker goroutine reads
 	// it while fanning tiles out. See setPreviewOn.
 	previewOn bool
+	upload    *pendingUpload
 }
 
 // clientKind names the connection for a log line. conn.kind is only set by
@@ -442,6 +451,9 @@ func (c *conn) serve() {
 // cleanup unsubscribes the connection, removes it from the live-connections
 // set, and closes its subscriber (and socket).
 func (c *conn) cleanup() {
+	c.srv.opMu.Lock()
+	c.cancelUpload()
+	c.srv.opMu.Unlock()
 	c.srv.unsubscribe(c)
 	c.srv.mu.Lock()
 	delete(c.srv.conns, c)
@@ -469,6 +481,8 @@ func (c *conn) handle(msg Message) {
 		}
 	}
 	switch msg.Type {
+	case TypeUploadBegin, TypeUploadChunk, TypeUploadFinish, TypeUploadCancel:
+		c.handleUpload(msg)
 	case TypeCreateWorkspace:
 		id := c.srv.reg.AddWorkspace(msg.Name, msg.ClientRef)
 		c.reply(&Message{Type: TypeWorkspaceCreated, CID: msg.CID, WorkspaceID: id, Name: msg.Name, ClientRef: msg.ClientRef})

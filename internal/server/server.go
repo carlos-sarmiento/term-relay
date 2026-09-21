@@ -293,11 +293,14 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 
 func browserMessage(m *sessiond.Message) bool {
 	switch m.Type {
-	case sessiond.TypeListWorkspaces, sessiond.TypeCreateWorkspace, sessiond.TypeRenameWorkspace,
+	case sessiond.TypeUploadBegin, sessiond.TypeUploadChunk, sessiond.TypeUploadFinish, sessiond.TypeUploadCancel, sessiond.TypeListWorkspaces, sessiond.TypeCreateWorkspace, sessiond.TypeRenameWorkspace,
 		sessiond.TypeCloseWorkspace, sessiond.TypeAttach, sessiond.TypeCreatePane, sessiond.TypeRenamePane, sessiond.TypeResize,
 		sessiond.TypePaneFocus, sessiond.TypeSaveLayout, sessiond.TypeSetWorkspaceTheme,
 		sessiond.TypeCloseIntent, sessiond.TypeCloseConfirm:
 	default:
+		return false
+	}
+	if len(m.UploadData) > 24<<10 || len(m.UploadID) > 100 || m.UploadPath != "" {
 		return false
 	}
 	if len(m.Name) > 200 || len(m.Title) > 200 || len(m.Layout) > 16<<10 || len(m.WorkspaceID) > 64 || len(m.Theme) > 32 || len(m.Ticket) > 256 {

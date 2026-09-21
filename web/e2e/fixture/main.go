@@ -4,7 +4,10 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -70,7 +73,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	handler, err := server.New(server.Config{PublicOrigin: origin, TrustedProxyIPs: []string{"127.0.0.1"}, AllowedUsers: []string{"browser-test"}, SessionSocket: socket, ProxyTokenFile: "test-only"}, assets, []byte(secret))
+	certificate := []byte("term-relay browser test certificate")
+	fingerprint := sha256.Sum256(certificate)
+	handler, err := server.New(server.Config{PublicOrigin: origin, TrustedProxyIPs: []string{"127.0.0.1"}, AllowedUsers: []string{"browser-test"}, AllowedClientCertificateSHA256: []string{hex.EncodeToString(fingerprint[:])}, SessionSocket: socket, ProxyTokenFile: "test-only"}, assets, []byte(secret))
 	if err != nil {
 		return err
 	}
@@ -88,6 +93,7 @@ func run() error {
 		}
 		r.Header.Del("Authorization")
 		r.Header.Set("X-Forwarded-User", "browser-test")
+		r.Header.Set("X-Forwarded-Tls-Client-Cert", base64.StdEncoding.EncodeToString(certificate))
 		r.Header.Set("X-Term-Relay-Proxy-Token", secret)
 		proxy.ServeHTTP(w, r)
 	}))

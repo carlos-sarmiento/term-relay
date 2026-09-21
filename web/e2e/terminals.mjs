@@ -1,12 +1,12 @@
 import { chromium } from '@playwright/test';
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { mkdir } from 'node:fs/promises';
 
 const secret = randomBytes(32).toString('hex');
-const child = spawn('../bin/term-relay-browser-fixture', [], {env:{...process.env,TERM_RELAY_TEST_SECRET:secret},stdio:['ignore','pipe','pipe']});
+const child = spawn('../bin/term-relay-browser-fixture', [], {env:{...process.env,SHELL:'/bin/sh',TERM_RELAY_TEST_SECRET:secret},stdio:['ignore','pipe','pipe']});
 let logs=''; child.stderr.on('data',b=>{logs+=b;});
 const startup = new Promise((resolve,reject)=>{let text='';child.stdout.on('data',b=>{text+=b;if(text.includes('\n')){try{resolve(JSON.parse(text.split('\n')[0]).url);}catch(e){reject(e);}}});child.on('exit',code=>reject(new Error(`fixture exited ${code}: ${logs}`)));});
 let browser;
@@ -52,6 +52,23 @@ try {
   await pageB.locator('.xterm-helper-textarea').first().evaluate(field=>{const data=new DataTransfer();data.setData('text/plain','one\ntwo');field.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}));});
   await sees(pageB,'mode_bytes=1b4f411b5b3230307e6f6e650d74776f1b5b3230317e');
   console.log('PASS: fresh-client daemon replay restores application Up and bracketed multiline paste bytes');
+  // Browser file paste and drop cross the authenticated relay into real files.
+  for (const [kind, name, bytes] of [
+    ['paste', 'clipboard.png', Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'))],
+    ['drop', "../../file';echo BAD;.bin", Array.from(Buffer.alloc(50000, 173))],
+  ]) {
+    await pageB.locator('.xterm-helper-textarea').first().focus();
+    await pageB.keyboard.type(`python3 -c 'import pathlib,hashlib,sys; print("uploaded_"+hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())' `);
+    await pageB.locator('.xterm-helper-textarea').first().evaluate((field,{kind,name,bytes})=>{
+      const data=new DataTransfer();data.items.add(new File([new Uint8Array(bytes)],name,{type:kind==='paste'?'image/png':'application/octet-stream'}));
+      field.dispatchEvent(kind==='paste'?new ClipboardEvent('paste',{clipboardData:data,bubbles:true,cancelable:true}):new DragEvent('drop',{dataTransfer:data,bubbles:true,cancelable:true}));
+    },{kind,name,bytes});
+    await pageB.waitForFunction(()=>document.querySelector('#message').textContent==='1 file pasted');
+    await pageB.keyboard.press('Enter');
+    await sees(pageB,'uploaded_'+createHash('sha256').update(Buffer.from(bytes)).digest('hex'));
+    await pageB.evaluate(()=>document.querySelector('#message').textContent='');
+  }
+  console.log('PASS: image clipboard paste and multi-chunk file drop preserve exact bytes through the real relay');
   await pageA.getByRole('button',{name:'New terminal',exact:true}).click();await pageA.waitForFunction(()=>document.querySelectorAll('.pane').length===2);
   await pageB.waitForFunction(()=>document.querySelectorAll('.pane').length===2);
   await pageA.locator('#layout').selectOption('columns');await pageB.waitForFunction(()=>document.querySelector('#layout').value==='columns');
@@ -90,9 +107,13 @@ try {
   await connected(workspacePage);await workspacePage.getByRole('button',{name:'Open terminal',exact:true}).click();await workspacePage.locator('.pane').waitFor();
   await type(workspacePage,"printf 'isolated_%s\\n' workspace");await sees(workspacePage,'isolated_workspace');
   await pageB.goto(`${url}?workspace=Builds`);await sees(pageB,'isolated_workspace');
+  assert.equal(await pageB.evaluate(()=>localStorage.getItem('term-relay.workspace')),'Builds');
+  await pageB.goto(url);await sees(pageB,'isolated_workspace');
+  assert.equal(new URL(pageB.url()).searchParams.get('workspace'),'Builds');
   await mkdir('test-results',{recursive:true});await workspacePage.screenshot({path:'test-results/desktop.png',fullPage:true});await pageB.screenshot({path:'test-results/mobile.png',fullPage:true});
-  // Leave the named URL before destroying it: a missing named URL creates it.
-  await pageB.goto(url);await connected(pageB);
+  // Leave the named URL before destroying it: an explicit missing name creates it.
+  await pageB.goto(`${url}?workspace=default`);await connected(pageB);
+  assert.equal(await pageB.evaluate(()=>localStorage.getItem('term-relay.workspace')),'default');
   await workspacePage.getByRole('button',{name:'Settings',exact:true}).click();await workspacePage.getByTitle('Destroy Builds',{exact:true}).click();await workspacePage.locator('#dialog-ok').click();
   await workspacePage.waitForFunction(()=>!document.querySelector('#workspace-management').textContent.includes('Builds'));
   await pageB.waitForFunction(()=>!document.querySelector('#workspace-management').textContent.includes('Builds'));
@@ -103,6 +124,10 @@ try {
   await pageA.getByRole('button',{name:'Settings',exact:true}).click();await pageA.locator('#appearance-dialog').waitFor({state:'visible'});assert.equal(await pageA.locator('#appearance-font').inputValue(),'Hack Nerd Font Mono');assert.equal(await pageA.locator('#appearance-size').inputValue(),'14');await pageA.locator('#appearance-cancel').click();
   console.log('PASS: shared terminals/TUI replay, compact desktop/mobile layout, bundled fonts, themes, persistent validated appearance, rename/close and reconnect.');
 } finally {
-  await browser?.close();child.kill('SIGTERM');await Promise.race([once(child,'exit'),new Promise(resolve=>setTimeout(resolve,5000).unref())]);
+  await browser?.close();
+  if (child.exitCode === null && child.signalCode === null) {
+    const exited=once(child,'exit'); child.kill('SIGTERM');
+    await Promise.race([exited,new Promise(resolve=>setTimeout(resolve,5000).unref())]);
+  }
   if(child.exitCode===null)child.kill('SIGKILL');
 }

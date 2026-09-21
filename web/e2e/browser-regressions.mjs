@@ -65,7 +65,9 @@ try {
     document.querySelector('#dialog').close('cancel');await tick();
     check(document.querySelector('#appearance-dialog').open&&size.value==='23'&&localStorage.getItem('term-relay.appearance')===saved&&!ws.sent.some(x=>typeof x==='string'&&JSON.parse(x).type==='set-workspace-theme'),'browser-05 destroy cancellation preserves unsaved settings');
     document.querySelector('#appearance-dialog').close();await tick();current.term.focus();
-    check(!key(current.term.textarea,'KeyV',{metaKey:false,ctrlKey:true}),'browser-03 no new Ctrl paste shortcut');
+    check(key(current.term.textarea,'KeyV',{metaKey:false,ctrlKey:true}),'browser-03 Ctrl+V intercepted');await tick();
+    check(key(current.term.textarea,'KeyV',{metaKey:false,ctrlKey:true,shiftKey:true}),'browser-03 Ctrl+Shift+V intercepted');await tick();
+    check(key(current.term.textarea,'KeyV',{metaKey:false,altKey:true}),'browser-03 Alt+V intercepted');await tick();
     ws.sent=[];check(key(current.term.textarea,'KeyV'),'browser-03 Cmd+V retained');await tick();check(inputs().at(-1).text==='one\rtwo\rthree','browser-03 terminal shortcut uses paste API');
     current.term.select(0,0,1);
     check(key(current.term.textarea,'KeyC'),'browser-03 Cmd+C retained');

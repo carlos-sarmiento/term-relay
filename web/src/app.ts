@@ -13,6 +13,7 @@ interface PaneInfo { paneId: number; title?: string; cols?: number; rows?: numbe
 interface Message extends Partial<PaneInfo> {
   type: string; cid?: number; workspaceId?: string; name?: string; workspaces?: Workspace[];
   panes?: PaneInfo[]; layout?: string; theme?: Appearance['theme']; error?: string; targetKind?: string; ticket?: string;
+  uploadId?: string; uploadData?: string; uploadSize?: number; uploadPath?: string;
   closeStatus?: string; busyCount?: number; unknownCount?: number;
 }
 interface Pane { info: PaneInfo; root: HTMLElement; host: HTMLElement; term: Terminal; fit: FitAddon; search: SearchAddon; replay: number; replayParsing: number; pending: number; observer: ResizeObserver; disposeRendering: () => void }
@@ -28,6 +29,14 @@ document.documentElement.dataset.theme = appearance.theme;
 let creatorRef = '', ownSize = new Set<number>(), messageTimer = 0, appearanceGeneration = 0;
 const encoder = new TextEncoder();
 const mobile = matchMedia('(max-width:700px)');
+const workspaceKey = 'term-relay.workspace';
+
+function readLastWorkspace() {
+  try { return localStorage.getItem(workspaceKey)?.trim() || ''; } catch { return ''; }
+}
+function saveLastWorkspace(workspace: string) {
+  try { localStorage.setItem(workspaceKey, workspace); } catch { /* The URL still preserves the current workspace. */ }
+}
 
 function notice(text: string) { el('message').textContent = text; el('message').hidden = false; clearTimeout(messageTimer); messageTimer = window.setTimeout(() => el('message').hidden = true, 6500); }
 function online() { return socket?.readyState === WebSocket.OPEN; }
@@ -112,10 +121,12 @@ function receive(m: Message) {
       workspaces = m.workspaces || [];
       renderWorkspaceManagement();
       if (!destroyingWorkspaces && !requested && (!attached || !workspaces.some(w => w.workspaceId === attached))) {
-        const query = new URLSearchParams(location.search).get('workspace');
+        const params = new URLSearchParams(location.search);
+        const explicit = params.has('workspace');
+        const query = (explicit ? params.get('workspace') : readLastWorkspace()) || '';
         const ws = workspaces.find(w => workspaceQuery(w) === query);
         if (ws) action(() => attach(ws.workspaceId, workspaceQuery(ws)))();
-        else if (query) action(async () => {
+        else if (explicit && query) action(async () => {
           const created = await request({type:'create-workspace', name:query});
           await attach(created.workspaceId!, query);
         })();
@@ -132,6 +143,8 @@ function receive(m: Message) {
       const previousMaximized = m.workspaceId === attached ? maximized : 0;
       const hadFocus = [...panes.values()].some(p => p.root.contains(document.activeElement));
       disposePanes(); attached = m.workspaceId || ''; requested = ''; wsAttached = true; ownSize.clear();
+      const currentWorkspace = workspaces.find(w => w.workspaceId === attached);
+      if (currentWorkspace) saveLastWorkspace(workspaceQuery(currentWorkspace));
       if (m.theme && m.theme !== appearance.theme) {
         appearanceGeneration++;
         appearance = {...appearance, theme:m.theme};
@@ -177,7 +190,9 @@ async function attach(id: string, query?: string) {
     await request({type:'attach', workspaceId:id});
     if (connection !== socket) return;
     const workspace = workspaces.find(w => w.workspaceId === id);
-    const url = new URL(location.href); url.searchParams.set('workspace', query || (workspace ? workspaceQuery(workspace) : 'default'));
+    const current = query || (workspace ? workspaceQuery(workspace) : 'default');
+    saveLastWorkspace(current);
+    const url = new URL(location.href); url.searchParams.set('workspace', current);
     history.replaceState(null, '', url);
   } catch (e) { if (connection === socket) requested = ''; throw e; }
 }
@@ -263,23 +278,81 @@ function base64(data: Uint8Array) {
   for (let offset=0; offset<data.length; offset+=0x8000) binary += String.fromCharCode(...data.subarray(offset, offset+0x8000));
   return btoa(binary);
 }
+const maxUploadSize = 20 * 1024 * 1024;
+let pasteQueue: Promise<void> = Promise.resolve();
+function pasteTarget(target = panes.get(active)) {
+  const connection = socket, workspace = attached;
+  return {target, connection, valid: () => !!target && panes.get(target.info.paneId) === target && socket === connection && attached === workspace && !requested && wsAttached && online() && target.replay === 0 && target.replayParsing === 0};
+}
+function queueFiles(files: File[], context: ReturnType<typeof pasteTarget>) {
+  const job = pasteQueue.then(() => uploadFiles(files, context));
+  pasteQueue = job.catch(() => {});
+  return job;
+}
+async function uploadFiles(files: File[], {target, connection, valid}: ReturnType<typeof pasteTarget>) {
+  if (!target || !valid()) throw new Error('Terminal is unavailable');
+  if (files.some(file => file.size > maxUploadSize)) throw new Error('Files must be 20 MiB or smaller');
+  const paths: string[] = [];
+  for (const file of files) {
+    if (!valid()) throw new Error('Upload target changed');
+    notice(`Uploading ${file.name}…`);
+    let uploadId: string | undefined;
+    try {
+      const begin = await request({type:'upload-begin', paneId:target.info.paneId, name:file.name.slice(0,200), uploadSize:file.size});
+      uploadId = begin.uploadId;
+      if (!uploadId) throw new Error('Server did not accept upload');
+      for (let offset = 0; offset < file.size; offset += 24 * 1024) {
+        if (!valid()) throw new Error('Upload target changed');
+        const bytes = new Uint8Array(await file.slice(offset, offset + 24 * 1024).arrayBuffer());
+        if (!valid()) throw new Error('Upload target changed');
+        await request({type:'upload-chunk',paneId:target.info.paneId,uploadId,uploadData:base64(bytes)});
+      }
+      if (!valid()) throw new Error('Upload target changed');
+      const result = await request({type:'upload-finish',paneId:target.info.paneId,uploadId});
+      if (!result.uploadPath) throw new Error('Server did not return an uploaded path');
+      paths.push(result.uploadPath);
+    } catch (error) {
+      if (uploadId && socket === connection && online()) await request({type:'upload-cancel',uploadId}).catch(() => {});
+      throw error;
+    }
+  }
+  if (!valid()) throw new Error('Upload finished, but the terminal target changed');
+  // One paste event per file lets Codex recognize each image independently.
+  // Shell quoting prevents filenames (or runtime directory names) becoming code.
+  for (const path of paths) target.term.paste("'" + path.replaceAll("'", "'\\''") + "' ");
+  notice(`${paths.length} file${paths.length === 1 ? '' : 's'} pasted`);
+}
 async function pasteClipboard() {
-  const target = panes.get(active), connection = socket;
-  if (!target) return;
-  const valid = () => panes.get(target.info.paneId) === target && socket === connection;
-  if (navigator.clipboard.read) {
-    const items = await navigator.clipboard.read();
-    for (const item of items) {
-      const type = item.types.find(value => value.startsWith('image/'));
-      if (!type) continue;
-      const bytes = new Uint8Array(await (await item.getType(type)).arrayBuffer());
-      const encoded = base64(bytes);
-      if (valid()) input(target.info.paneId, encoder.encode(`\x1b]1337;File=inline=1;preserveAspectRatio=1;size=${bytes.length}:${encoded}\x07`));
+  const context = pasteTarget();
+  if (!context.target || !context.valid()) return;
+  if (navigator.clipboard?.read) {
+    try {
+      const items = await navigator.clipboard.read();
+      const files: File[] = [];
+      let text = '';
+      for (const item of items) {
+        const type = item.types.find(value => value.startsWith('image/'));
+        if (type) files.push(new File([await item.getType(type)], `clipboard.${type === 'image/jpeg' ? 'jpg' : type.split('/')[1]}`, {type}));
+        else if (item.types.includes('text/plain')) text += await (await item.getType('text/plain')).text();
+      }
+      if (files.length) { await queueFiles(files, context); return; }
+      if (text && context.valid()) context.target.term.paste(text);
       return;
+    } catch (error) {
+      // A read permission failure can still allow text-only clipboard access.
+      if (!(error instanceof DOMException && ['NotAllowedError','NotSupportedError'].includes(error.name))) throw error;
     }
   }
   const text = await navigator.clipboard.readText();
-  if (text && valid()) target.term.paste(text);
+  if (text && context.valid()) context.target.term.paste(text);
+}
+function pasteEvent(event: ClipboardEvent, target: Pane) {
+  event.preventDefault(); event.stopImmediatePropagation();
+  const context = pasteTarget(target), data = event.clipboardData;
+  if (!data || !context.valid()) return;
+  const files = Array.from(data.files);
+  if (files.length) void queueFiles(files, context).catch(error => notice(`Could not paste files: ${error.message}`));
+  else target.term.paste(data.getData('text/plain'));
 }
 function openTerminalLink(event: MouseEvent, uri: string) {
   if (event.button !== 0) return;
@@ -337,6 +410,14 @@ function addPane(info: PaneInfo) {
   const p: Pane={info,root,host,term,fit,search,replay:info.totalSeq||0,replayParsing:0,pending:0,disposeRendering,observer:new ResizeObserver(()=>{if(ownSize.has(info.paneId)) fitPane(info.paneId,false);})};
   panes.set(info.paneId,p); p.observer.observe(host);
   host.addEventListener('pointerdown',()=>activate(info.paneId,false));
+  host.addEventListener('paste',event=>pasteEvent(event,p),true);
+  host.addEventListener('dragover',event=>{event.preventDefault(); if(event.dataTransfer) event.dataTransfer.dropEffect='copy';});
+  host.addEventListener('drop',event=>{
+    event.preventDefault(); event.stopPropagation(); activate(info.paneId,true);
+    const files = Array.from(event.dataTransfer?.files ?? []);
+    if (files.length) void queueFiles(files,pasteTarget(p)).catch(error=>notice(`Could not upload files: ${error.message}`));
+    else if (pasteTarget(p).valid()) p.term.paste(event.dataTransfer?.getData('text/plain') ?? '');
+  });
   term.onData(data=>{if(panes.get(info.paneId)===p && p.replay===0 && p.replayParsing===0) input(info.paneId,encoder.encode(data));});
   term.onBinary(data=>{if(panes.get(info.paneId)===p && p.replay===0 && p.replayParsing===0) input(info.paneId,Uint8Array.from(data,c=>c.charCodeAt(0)&255));});
   } catch (error) { term.dispose(); root.remove(); throw error; }
@@ -404,16 +485,17 @@ window.addEventListener('keydown', event => {
   }
   if (!pane?.host.contains(target)) return;
   const ctrlCopy = event.ctrlKey && event.shiftKey && event.code === 'KeyC';
+  // Consume every Ctrl/Alt+V variant Codex treats as a native clipboard read.
+  if (event.code === 'KeyV' && (event.ctrlKey || event.altKey || event.metaKey)) {
+    event.preventDefault(); event.stopImmediatePropagation();
+    void pasteClipboard().catch(error => notice(`Could not paste: ${String(error.message ?? error)}. Try the browser's Paste menu.`));
+    return;
+  }
   if (!event.metaKey && !ctrlCopy) return;
   const terminal = panes.get(active)?.term;
   if (event.code === 'KeyC' && (terminal?.hasSelection() || ctrlCopy)) {
     event.preventDefault(); event.stopImmediatePropagation();
     if (terminal?.hasSelection()) void navigator.clipboard.writeText(terminal.getSelection()).catch(error => notice(`Could not copy terminal selection: ${String(error.message ?? error)}`));
-    return;
-  }
-  if (event.code === 'KeyV') {
-    event.preventDefault(); event.stopImmediatePropagation();
-    void pasteClipboard().catch(error => notice(`Could not paste into terminal: ${String(error.message ?? error)}`));
     return;
   }
   if (event.code === 'KeyF') {

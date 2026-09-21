@@ -126,7 +126,24 @@ policy; removing an IdP session does not close an already accepted WebSocket.
 Closing the browser tab detaches it; it does not log out of the identity provider.
 
 Browser terminal output cannot read or write the clipboard. Normal browser
-selection/copy/paste remains available. Terminal names render as text.
+selection/copy/paste remains available. Ctrl+V, Ctrl+Shift+V, Alt+V, and Cmd+V
+paste through the browser rather than requesting a clipboard on the terminal
+host. The browser must allow clipboard access for keyboard paste; its Paste menu
+can also deliver text or files directly.
+
+Paste images/files or drop files onto a terminal to upload them and insert
+quoted paths without submitting input. Codex recognizes pasted image paths as
+attachments when image input is enabled. Other files arrive as paths for the
+active application to use. Uploads are stored in a private directory beside the
+session daemon socket, with a 20 MiB per-file limit and limits of 256 MiB and
+1024 files per daemon lifetime. Completed files survive browser reconnects and
+are deleted on graceful daemon shutdown; interrupted transfers are deleted on
+cancellation or disconnect. After a daemon crash, leftover `uploads-*`
+directories can be removed once their files are no longer needed. Paths refer to
+the daemon's filesystem. Programs reached through a nested SSH session or a
+separate container need their own file transfer.
+
+Terminal names render as text.
 
 ## Scope and maintenance
 

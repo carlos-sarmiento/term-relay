@@ -203,7 +203,18 @@ func ReadFrame(r io.Reader) (kind byte, payload []byte, err error) {
 // error is this struct with a different Type. The JSON tags are FROZEN per the
 // v1 wire protocol contract (see
 // docs/plans/2026-06-01-session-persistence-design.md) and must never change.
+const (
+	TypeUploadBegin  = "upload-begin"
+	TypeUploadChunk  = "upload-chunk"
+	TypeUploadFinish = "upload-finish"
+	TypeUploadCancel = "upload-cancel"
+)
+
 type Message struct {
+	UploadID    string          `json:"uploadId,omitempty"`
+	UploadData  []byte          `json:"uploadData,omitempty"`
+	UploadSize  int64           `json:"uploadSize,omitempty"`
+	UploadPath  string          `json:"uploadPath,omitempty"`
 	Type        string          `json:"type"`
 	CID         uint64          `json:"cid,omitempty"`         // request/reply correlation, 0 = unsolicited event
 	ClientRef   string          `json:"clientRef,omitempty"`   // client-minted optimistic-create correlation id

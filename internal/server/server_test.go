@@ -344,3 +344,20 @@ func TestTwoBrowsersShareShellAndReconnect(t *testing.T) {
 		t.Fatal("size did not propagate")
 	}
 }
+
+func TestBrowserUploadVocabulary(t *testing.T) {
+	for _, kind := range []string{sessiond.TypeUploadBegin, sessiond.TypeUploadChunk, sessiond.TypeUploadFinish, sessiond.TypeUploadCancel} {
+		if !browserMessage(&sessiond.Message{Type: kind}) {
+			t.Fatalf("rejected upload message %s", kind)
+		}
+	}
+	for _, m := range []sessiond.Message{
+		{Type: sessiond.TypeUploadChunk, UploadData: make([]byte, (24<<10)+1)},
+		{Type: sessiond.TypeUploadFinish, UploadPath: "/tmp/arbitrary"},
+		{Type: sessiond.TypeUploadCancel, UploadID: strings.Repeat("a", 101)},
+	} {
+		if browserMessage(&m) {
+			t.Fatalf("accepted invalid upload message %s", m.Type)
+		}
+	}
+}
