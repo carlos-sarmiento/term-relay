@@ -52,7 +52,9 @@ identity provider.
 The single toolbar holds terminal tabs, an inline rename button, a close button,
 the new-terminal **+**, layout, connection status, and **Appearance** (⚙).
 Select a workspace only by opening the URL with its `?workspace=` query
-parameter. There are no separate page/pane headers, footer, outer terminal
+parameter. Without a workspace in the URL, the browser restores its last
+workspace or opens **main** if none is saved, creating it if needed.
+There are no separate page/pane headers, footer, outer terminal
 gutters, or Disconnect button. The terminal text keeps its inner padding. Close
 the browser tab to detach without stopping a shell.
 
@@ -68,7 +70,8 @@ Term Relay itself, never from a third-party font server.
 **Ayu light** matches the [Ayu VS Code extension's Light theme](https://github.com/ayu-theme/vscode-ayu/blob/444ef92911cb75c3933c8003e3a7c79b6b6c914f/ayu-light.json),
 including its terminal background, foreground, all 16 ANSI colors, and VS Code's
 cursor and selection defaults. The application uses its gray surfaces and orange
-accents. Select **Appearance (⚙) → Theme → Ayu light → Save** to enable it.
+accents. Ayu light is the default for the browser and new workspaces; saved
+theme choices are preserved. **Reset** also restores Ayu light.
 Changing appearance never restarts terminal processes. Font changes refit the
 active terminal using the same shared-sizing rules as typing or focusing it.
 

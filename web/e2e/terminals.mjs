@@ -26,6 +26,8 @@ try {
   for(const p of [pageA,pageB]) p.on('pageerror',e=>errors.push(String(e)));
   const connected=p=>p.locator('#connection[data-state="online"]').waitFor();
   await pageA.goto(url);await connected(pageA);
+  await pageA.waitForURL('**/?workspace=main');
+  assert.equal(await pageA.evaluate(()=>document.documentElement.dataset.theme),'ayu-light');
   await pageA.getByRole('button',{name:'Open terminal',exact:true}).click();
   await pageA.locator('.pane').waitFor();
   assert.equal(await pageA.locator('header,footer,.pane-header,#disconnect').count(),0);
@@ -94,7 +96,7 @@ try {
   assert.equal(await pageA.locator('#appearance-size').evaluate(el=>el.checkValidity()),false);
   await pageA.locator('#appearance-cancel').click();
   await pageA.getByRole('button',{name:'Settings',exact:true}).click();await pageA.locator('#appearance-reset').click();await pageA.locator('#appearance-save').click();
-  await pageA.waitForFunction(()=>document.documentElement.dataset.theme==='kitty-dark');
+  await pageA.waitForFunction(()=>document.documentElement.dataset.theme==='ayu-light');
   await pageB.setViewportSize({width:390,height:844});await pageB.getByRole('tab').last().click();assert.equal(await pageB.locator('.pane:not([hidden])').count(),1);
   assert.equal(await pageB.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
   assert.ok(await pageB.locator('#panes').evaluate(el=>el.getBoundingClientRect().top<=78));

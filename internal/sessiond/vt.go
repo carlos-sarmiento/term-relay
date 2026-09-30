@@ -10,7 +10,7 @@ import (
 	"github.com/charmbracelet/x/vt"
 )
 
-const DefaultTheme = "kitty-dark"
+const DefaultTheme = "ayu-light"
 
 func ValidTheme(theme string) bool { return theme == "kitty-dark" || theme == "ayu-light" }
 

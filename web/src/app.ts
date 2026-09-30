@@ -123,14 +123,14 @@ function receive(m: Message) {
       if (!destroyingWorkspaces && !requested && (!attached || !workspaces.some(w => w.workspaceId === attached))) {
         const params = new URLSearchParams(location.search);
         const explicit = params.has('workspace');
-        const query = (explicit ? params.get('workspace') : readLastWorkspace()) || '';
+        const query = (explicit ? params.get('workspace')?.trim() : readLastWorkspace()) || 'main';
         const ws = workspaces.find(w => workspaceQuery(w) === query);
         if (ws) action(() => attach(ws.workspaceId, workspaceQuery(ws)))();
-        else if (explicit && query) action(async () => {
+        else action(async () => {
           const created = await request({type:'create-workspace', name:query});
+          await request({type:'set-workspace-theme', workspaceId:created.workspaceId, theme:appearance.theme});
           await attach(created.workspaceId!, query);
         })();
-        else if (workspaces[0]) action(() => attach(workspaces[0].workspaceId, workspaceQuery(workspaces[0])))();
       }
       // Each new WebSocket must attach, even if the previous one had live panes.
       if (!requested && attached && !wsAttached) {

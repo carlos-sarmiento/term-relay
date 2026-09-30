@@ -2,7 +2,7 @@ import type { ITheme } from '@xterm/xterm';
 
 export interface Appearance { font: string; size: number; theme: 'kitty-dark' | 'ayu-light' }
 export const appearanceKey = 'term-relay.appearance';
-export const defaults: Appearance = {font:'Hack Nerd Font Mono',size:14,theme:'kitty-dark'};
+export const defaults: Appearance = {font:'Hack Nerd Font Mono',size:14,theme:'ayu-light'};
 export function validFont(value: unknown): value is string {
   // A family name, never CSS, a URL, or a comma-separated declaration.
   return typeof value === 'string' && /^[\p{L}\p{N} _.-]{1,100}$/u.test(value) && value.trim().length > 0;
@@ -12,7 +12,7 @@ export function parseAppearance(value: unknown): Appearance {
   return {
     font:validFont(saved.font) ? saved.font.trim() : defaults.font,
     size:typeof saved.size === 'number' && Number.isInteger(saved.size) && saved.size >= 8 && saved.size <= 32 ? saved.size : defaults.size,
-    theme:saved.theme === 'ayu-light' ? 'ayu-light' : defaults.theme,
+    theme:saved.theme === 'ayu-light' || saved.theme === 'kitty-dark' ? saved.theme : defaults.theme,
   };
 }
 export function readAppearance(): Appearance {
