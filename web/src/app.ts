@@ -23,7 +23,7 @@ const el = <T extends HTMLElement = HTMLElement>(id: string) => document.getElem
 const panes = new Map<number, Pane>();
 const pending = new Map<number, { resolve: (m: Message) => void; reject: (e: Error) => void; timer: number }>();
 let socket: WebSocket | undefined, cid = 0, attached = '', requested = '', workspaces: Workspace[] = [];
-let active = 0, maximized = 0, layout = 'tabs', reconnectTimer = 0, retry = 0;
+let active = 0, maximized = 0, layout = 'tabs', reconnectTimer = 0, retry = 0, connectGeneration = 0;
 let appearance = readAppearance();
 document.documentElement.dataset.theme = appearance.theme;
 let creatorRef = '', ownSize = new Set<number>(), messageTimer = 0, appearanceGeneration = 0;
@@ -59,6 +59,12 @@ function updateControls() {
   el<HTMLButtonElement>('first-pane').disabled = !online();
   el<HTMLSelectElement>('layout').disabled = !online() || !attached;
 }
+function scheduleReconnect(needsLogin: boolean) {
+  el('reconnect').hidden = false;
+  el('sign-in').hidden = !needsLogin;
+  status(needsLogin ? 'Sign in to reconnect' : 'Reconnecting…', 'offline');
+  reconnectTimer = window.setTimeout(connect, Math.min(1000 * 2 ** Math.min(retry++, 4), 15000));
+}
 async function recoverConnection(ws: WebSocket) {
   // WebSocket errors do not expose HTTP status. Probe through the same auth
   // middleware without following redirects to the identity provider.
@@ -68,18 +74,33 @@ async function recoverConnection(ws: WebSocket) {
     needsLogin = response.type === 'opaqueredirect' || response.status === 401 || response.status === 403;
   } catch { /* Network failures are retriable, not evidence of expired login. */ }
   if (socket !== ws || online()) return;
-  el('sign-in').hidden = !needsLogin;
-  status(needsLogin ? 'Sign in to reconnect' : 'Reconnecting…', 'offline');
-  reconnectTimer = window.setTimeout(connect, Math.min(1000 * 2 ** Math.min(retry++, 4), 15000));
+  scheduleReconnect(needsLogin);
 }
-function connect() {
+// Every WebSocket needs a fresh token bound to this login session. The request
+// crosses the same authentication as the socket, so it also detects an expired
+// login. Resolves null when the browser must sign in again.
+async function sessionToken(): Promise<string | null> {
+  const response = await fetch('/api/session', {credentials:'same-origin',cache:'no-store',redirect:'manual',signal:AbortSignal.timeout(5000)});
+  if (response.type === 'opaqueredirect' || response.status === 401 || response.status === 403) return null;
+  if (!response.ok) throw new Error(`Session request failed with ${response.status}`);
+  const body: unknown = await response.json();
+  const token = (body as {token?: unknown} | null)?.token;
+  if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(token)) throw new Error('Invalid session token');
+  return token;
+}
+async function connect() {
+  const generation = ++connectGeneration;
   const previous = socket; socket = undefined;
   previous?.close();
   requested = ''; wsAttached = false; ownSize.clear();
   for (const p of pending.values()) { clearTimeout(p.timer); p.reject(new Error('Connection replaced')); } pending.clear();
   clearTimeout(reconnectTimer); status('Connecting…', 'offline');
   el('reconnect').hidden = true; el('sign-in').hidden = true;
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`);
+  let token: string | null | undefined;
+  try { token = await sessionToken(); } catch { /* Network failures are retriable. */ }
+  if (generation !== connectGeneration) return;
+  if (!token) { scheduleReconnect(token === null); return; }
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws?csrf=${encodeURIComponent(token)}`);
   socket = ws; ws.binaryType = 'arraybuffer';
   ws.onopen = () => { if (ws !== socket) return; retry = 0; status('Connected', 'online'); action(() => request({type:'list-workspaces'}))(); };
   ws.onmessage = event => {
@@ -468,7 +489,7 @@ el('tab-menu-close').onclick=action(()=>{const id=contextPaneId;hideTabMenu();if
 document.addEventListener('pointerdown',event=>{if(!el('tab-context-menu').hidden&&!el('tab-context-menu').contains(event.target as Node))hideTabMenu();});
 document.addEventListener('keydown',event=>{if(event.key==='Escape')hideTabMenu();});
 el('layout').onchange=action(async()=>{layout=el<HTMLSelectElement>('layout').value;maximized=0;renderPanes();await request({type:'save-layout',workspaceId:attached,layout:JSON.stringify({mode:layout})});});
-el('reconnect').onclick=()=>{wsAttached=false;retry=0;connect();};
+el('reconnect').onclick=()=>{wsAttached=false;retry=0;void connect();};
 el('sign-in').onclick=()=>location.reload();
 mobile.addEventListener('change',renderPanes);
 window.addEventListener('resize',()=>{for(const id of ownSize) fitPane(id,false);});

@@ -17,10 +17,17 @@ try {
   const errors=[]; page.on('pageerror',error=>errors.push(String(error)));
   await page.addInitScript(() => {
     window.queryLocalFonts=undefined;
-    window.connections=[];
+    window.connections=[];window.sessionRequests=0;
+    // There is no backend: answer the CSRF token request the UI makes before
+    // each WebSocket, and record that the socket URL carries that token.
+    const fetchBackend=window.fetch.bind(window);
+    window.fetch=(input,init)=>{
+      if(String(input)==='/api/session'){window.sessionRequests++;return Promise.resolve(new Response(JSON.stringify({token:'test-token',expiresAt:0}),{headers:{'Content-Type':'application/json'}}));}
+      return fetchBackend(input,init);
+    };
     window.WebSocket=class {
       static OPEN=1; readyState=0; sent=[]; closes=0;
-      constructor(url){if(url.endsWith('/ws'))window.connections.push(this);}
+      constructor(url){const u=new URL(url);if(u.pathname==='/ws'){this.csrf=u.searchParams.getAll('csrf');window.connections.push(this);}}
       send(data){this.sent.push(data);}
       close(){this.closes++;this.readyState=3;this.onclose?.({});}
     };
@@ -34,6 +41,7 @@ try {
     const tick=()=>new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
     const write=(p,text)=>new Promise(resolve=>p.term.write(text,resolve));
     const ws=window.connections[0]; ws.readyState=1; ws.onopen();
+    check(window.sessionRequests===1&&ws.csrf.length===1&&ws.csrf[0]==='test-token','websocket carries the CSRF token fetched just before it');
     ws.onmessage({data:JSON.stringify({type:'workspace-list',workspaces:[],cid:1})});
     const composition=(panes)=>a.receive({type:'composition',workspaceId:'w1',panes});
     composition([{paneId:1}]);
@@ -111,8 +119,8 @@ try {
     composition([{paneId:5}]);await write(a.panes.get(5),'usable');check(a.panes.get(5).term.buffer.active.getLine(0).translateToString().includes('usable'),'browser-01/07 optional addon failures preserve terminal');
     proto.activate=originalActivate;proto.dispose=originalDispose;a.ImageAddon.prototype.activate=imageActivate;
     let rejected=false;const pending=a.request({type:'test'}).catch(()=>{rejected=true;});
-    a.connect();await pending;const connecting=window.connections.at(-1);const oldOpen=connecting.onopen,oldMessage=connecting.onmessage,oldClose=connecting.onclose;
-    a.connect();const newest=window.connections.at(-1);oldOpen();oldMessage({data:JSON.stringify({type:'composition',workspaceId:'stale',panes:[]})});oldClose();
+    const firstConnect=a.connect();await pending;await firstConnect;const connecting=window.connections.at(-1);const oldOpen=connecting.onopen,oldMessage=connecting.onmessage,oldClose=connecting.onclose;
+    await a.connect();const newest=window.connections.at(-1);oldOpen();oldMessage({data:JSON.stringify({type:'composition',workspaceId:'stale',panes:[]})});oldClose();
     check(rejected&&ws.closes===1&&connecting.closes===1&&newest.sent.length===0&&a.panes.has(5)&&document.querySelector('#connection').dataset.state==='offline','browser-06 replacement rejects requests, closes sockets and ignores stale callbacks');
     newest.readyState=1;newest.onopen();let settled=false;
     const req=a.request({type:'test'}).then(()=>{settled=true;});const id=JSON.parse(newest.sent.at(-1)).cid;
@@ -136,11 +144,17 @@ try {
       window.fetch=async()=>response;await a.recoverConnection(newest);
       check(!document.querySelector('#sign-in').hidden,`auth response ${response.status}/${response.type} offers sign in`);
     }
-    let resolveProbe;window.fetch=()=>new Promise(resolve=>resolveProbe=resolve);
-    const staleProbe=a.recoverConnection(newest);a.connect();const scheduledBefore=scheduled.filter(x=>x.delay===15000).length;
-    resolveProbe({status:401});await staleProbe;
+    let resolveProbe;window.fetch=input=>input==='/api/health'?new Promise(resolve=>resolveProbe=resolve):originalFetch(input);
+    const staleProbe=a.recoverConnection(newest);const replacing=a.connect();const scheduledBefore=scheduled.filter(x=>x.delay===15000).length;
+    resolveProbe({status:401});await staleProbe;await replacing;
     check(document.querySelector('#sign-in').hidden&&scheduled.filter(x=>x.delay===15000).length===scheduledBefore,'stale auth probe cannot change new connection or schedule retry');
-    window.fetch=originalFetch;window.setTimeout=originalTimeout;
+    for(const [name,response,login] of [['expired login',{status:401},true],['redirect to login',{status:0,type:'opaqueredirect'},true],['server failure',{status:503,ok:false},false],['malformed token',{status:200,ok:true,json:async()=>({token:'bad token'})},false]]) {
+      const count=window.connections.length,before=scheduled.length;window.fetch=async()=>response;await a.connect();
+      check(window.connections.length===count&&scheduled.length===before+1&&document.querySelector('#sign-in').hidden===!login,`token ${name} opens no socket and ${login?'offers sign in':'retries'}`);
+    }
+    window.fetch=async()=>{throw new TypeError('offline');};const offlineCount=window.connections.length;await a.connect();
+    check(window.connections.length===offlineCount&&document.querySelector('#sign-in').hidden,'token network failure opens no socket and retries');
+    window.fetch=originalFetch;window.setTimeout=originalTimeout;await a.connect();
     composition([{paneId:10},{paneId:11}]);a.activate(11,true);
     composition([{paneId:10},{paneId:11}]);
     check(a.panes.get(11).root.classList.contains('active')&&a.panes.get(11).root.contains(document.activeElement),'reconnect composition preserves active terminal and keyboard focus');

@@ -7,7 +7,7 @@ services:
     ports:
       - "127.0.0.1:18321:8321"
     volumes:
-      - ./docker/debug.toml:/etc/term-relay/debug.toml:ro
+      - ./docker/debug.yaml:/etc/term-relay/debug.yaml:ro
     labels:
       - traefik.enable=true
       - traefik.docker.network=term-relay-debug

@@ -1,0 +1,7 @@
+listen: 0.0.0.0:8321
+public_origin: http://localhost:18321
+dev_origins:
+  - http://127.0.0.1:18321
+  - http://term-relay-debug.localhost:18321
+  - http://term-relay-debug.localhost
+session_socket: /tmp/term-relay/sessiond.sock

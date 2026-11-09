@@ -5,11 +5,11 @@ go 1.24.2
 toolchain go1.24.4
 
 require (
-	github.com/BurntSushi/toml v1.6.0
 	github.com/charmbracelet/x/ansi v0.11.7
 	github.com/charmbracelet/x/vt v0.0.0-20260602025833-85a30b5e440a
 	github.com/coder/websocket v1.8.14
 	github.com/creack/pty v1.1.24
+	go.yaml.in/yaml/v3 v3.0.4
 	golang.org/x/sys v0.41.0
 )
 

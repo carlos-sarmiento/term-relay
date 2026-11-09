@@ -16,7 +16,7 @@ RUN CGO_ENABLED=0 go build -trimpath -o /out/term-relay ./cmd/term-relay
 FROM alpine:latest
 COPY --from=build /out/term-relay /usr/local/bin/term-relay
 COPY docker/debug-entrypoint.sh /usr/local/bin/debug-entrypoint.sh
-COPY docker/debug.toml /etc/term-relay/debug.toml
+COPY docker/debug.yaml /etc/term-relay/debug.yaml
 RUN mkdir -p /var/lib/term-relay \
     && chmod 1777 /var/lib/term-relay \
     && chmod a+rx /usr/local/bin/term-relay /usr/local/bin/debug-entrypoint.sh \

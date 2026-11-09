@@ -12,13 +12,15 @@ network. Do not change live proxy networking just to validate the image.
 
 `dev_origins` contains exact origins, including scheme and port, and is consulted
 only with `dev_no_auth`. Production identity and proxy checks still apply in
-authenticated mode. For a disposable ephemeral port, mount a temporary config
-with that exact origin; arbitrary origins remain rejected.
+authenticated mode. WebSockets still need the CSRF token from `/api/session`,
+which the UI fetches automatically. For a disposable ephemeral port, mount a
+temporary YAML config with that exact origin; arbitrary origins remain rejected.
 
-The image includes its debug config; Compose mounts the checkout's copy for
-development. PID 1 supervises both services, forwards shutdown to both, waits
-up to five seconds before forced termination, and reaps them. Either service
-exiting ends the container with a failure status. A TERM shutdown exits 143.
+The image includes its debug config, `docker/debug.yaml`; Compose mounts the
+checkout's copy for development. PID 1 supervises both services, forwards
+shutdown to both, waits up to five seconds before forced termination, and
+reaps them. Either service exiting ends the container with a failure status.
+A TERM shutdown exits 143.
 
 Runtime recovery data lives at `/var/lib/term-relay/recovery.json`; the daemon
 socket lives under `/tmp/term-relay`. Recovery creates fresh shells after a
@@ -52,8 +54,9 @@ It starts one browser process, sequentially tests both identities, and makes
 no changes to Compose stacks or proxy networks. Run other browser suites only
 after it exits.
 
-The runtime checks cover real origin upgrades, terminal and recovery writes,
-reconnect input modes, recovered cwd titles through OSC133 D, and failure of
-each real service. Separate process doubles verify TERM delivery, exit status,
-shutdown duration, forced cleanup, and child reaping in a surviving process
-namespace. Testing the proxy Origin header does not exercise Traefik routing.
+The runtime checks cover real origin upgrades, CSRF token refusals, terminal
+and recovery writes, reconnect input modes, recovered cwd titles through
+OSC133 D, and failure of each real service. Separate process doubles verify
+TERM delivery, exit status, shutdown duration, forced cleanup, and child
+reaping in a surviving process namespace. Testing the proxy Origin header does
+not exercise Traefik routing.

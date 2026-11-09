@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/BurntSushi/toml"
 	"term-relay/internal/server"
 	"term-relay/internal/sessiond"
 	"term-relay/web"
@@ -56,7 +55,7 @@ func run(args []string) error {
 		}
 		return s.ListenAndServeRecovery(ctx, *state)
 	case "serve":
-		path := flags.String("config", "", "Term Relay TOML configuration (required)")
+		path := flags.String("config", "", "Term Relay YAML configuration (required)")
 		devNoAuth := flags.Bool("dev-no-auth", false, "development only: disable proxy authentication")
 		if err := flags.Parse(args[1:]); err != nil {
 			return err
@@ -64,13 +63,9 @@ func run(args []string) error {
 		if *path == "" || flags.NArg() != 0 {
 			return errors.New("usage: term-relay serve --config PATH")
 		}
-		var cfg server.Config
-		meta, err := toml.DecodeFile(*path, &cfg)
+		cfg, err := server.LoadConfig(*path)
 		if err != nil {
 			return err
-		}
-		if len(meta.Undecoded()) > 0 {
-			return fmt.Errorf("unknown configuration keys: %v", meta.Undecoded())
 		}
 		if cfg.Listen == "" {
 			cfg.Listen = "127.0.0.1:8321"

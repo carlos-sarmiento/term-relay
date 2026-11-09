@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -23,30 +24,19 @@ import (
 	"term-relay/internal/sessiond"
 )
 
-type Config struct {
-	Listen          string   `toml:"listen"`
-	PublicOrigin    string   `toml:"public_origin"`
-	DevOrigins      []string `toml:"dev_origins"`
-	TrustedProxyIPs []string `toml:"trusted_proxy_ips"`
-	AllowedUsers    []string `toml:"allowed_users"`
-	// Exact SHA-256 fingerprints of client-certificate DER passed by the
-	// trusted TLS proxy in X-Forwarded-Tls-Client-Cert.
-	AllowedClientCertificateSHA256 []string `toml:"allowed_client_certificate_sha256"`
-	// Optional defense in depth: Traefik overwrites X-Term-Relay-Proxy-Token.
-	ProxyTokenFile string `toml:"proxy_token_file"`
-	DevNoAuth      bool   `toml:"dev_no_auth"`
-	SessionSocket  string `toml:"session_socket"`
-}
-
 type Server struct {
 	cfg         Config
 	origin      *url.URL
 	peers       map[netip.Addr]bool
-	users       map[string]bool
+	groups      map[string]bool
 	clientCerts map[[sha256.Size]byte]bool
 	proxyToken  []byte
-	files       http.Handler
-	dial        func(context.Context) (net.Conn, error)
+	// Per-process CSRF signing key. It is never logged or persisted, so a
+	// restart invalidates outstanding tokens and the UI fetches new ones.
+	csrfKey []byte
+	now     func() time.Time
+	files   http.Handler
+	dial    func(context.Context) (net.Conn, error)
 }
 
 func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
@@ -67,13 +57,23 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && (ip.IsLoopback() || cfg.DevNoAuth)) {
 		return nil, errors.New("public_origin must use HTTPS")
 	}
-	if !cfg.DevNoAuth && (len(cfg.TrustedProxyIPs) == 0 || len(cfg.AllowedUsers) == 0 || len(cfg.AllowedClientCertificateSHA256) == 0) || cfg.SessionSocket == "" {
-		return nil, errors.New("trusted_proxy_ips, allowed_users, allowed_client_certificate_sha256 and session_socket are required")
+	if !cfg.DevNoAuth && (len(cfg.TrustedProxyIPs) == 0 || cfg.Issuer == "" || len(cfg.AllowedClientCertificateSHA256) == 0) || cfg.SessionSocket == "" {
+		return nil, errors.New("trusted_proxy_ips, issuer, allowed_client_certificate_sha256 and session_socket are required")
+	}
+	if cfg.Issuer != "" {
+		v, err := url.Parse(cfg.Issuer)
+		if err != nil || v.Scheme != "https" || v.Host == "" || v.User != nil || v.RawQuery != "" || v.Fragment != "" || strings.ContainsAny(cfg.Issuer, " \t\r\n,") {
+			return nil, fmt.Errorf("issuer must be the exact HTTPS issuer URL, got %q", cfg.Issuer)
+		}
 	}
 	if cfg.ProxyTokenFile != "" && len(proxyToken) < 32 {
 		return nil, errors.New("proxy token must contain at least 32 bytes")
 	}
-	s := &Server{cfg: cfg, origin: u, peers: map[netip.Addr]bool{}, users: map[string]bool{}, clientCerts: map[[sha256.Size]byte]bool{}, proxyToken: proxyToken, files: http.FileServer(http.FS(assets))}
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generate CSRF key: %w", err)
+	}
+	s := &Server{cfg: cfg, origin: u, peers: map[netip.Addr]bool{}, groups: map[string]bool{}, clientCerts: map[[sha256.Size]byte]bool{}, proxyToken: proxyToken, csrfKey: key, now: time.Now, files: http.FileServer(http.FS(assets))}
 	for _, v := range cfg.TrustedProxyIPs {
 		addr, err := netip.ParseAddr(v)
 		if err != nil || addr.IsUnspecified() {
@@ -81,11 +81,14 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 		}
 		s.peers[addr.Unmap()] = true
 	}
-	for _, v := range cfg.AllowedUsers {
-		if v == "" || strings.TrimSpace(v) != v || strings.ContainsAny(v, "\r\n,") {
-			return nil, errors.New("allowed_users must contain exact nonempty identities")
+	for _, v := range cfg.AllowedGroups {
+		if !groupName.MatchString(v) {
+			return nil, fmt.Errorf("invalid allowed_groups entry %q: group names match %s", v, groupName)
 		}
-		s.users[v] = true
+		s.groups[v] = true
+	}
+	if !cfg.DevNoAuth && len(s.groups) == 0 {
+		log.Printf("web: allowed_groups is empty; every human will be denied")
 	}
 	for _, v := range cfg.AllowedClientCertificateSHA256 {
 		decoded, err := hex.DecodeString(strings.ReplaceAll(v, ":", ""))
@@ -116,36 +119,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		wsOrigin.Scheme = "ws"
 	}
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self'; connect-src 'self' "+wsOrigin.String()+"; worker-src 'self'; manifest-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; object-src 'none'")
-	if !s.cfg.DevNoAuth {
-		peer, err := netip.ParseAddrPort(r.RemoteAddr)
-		if err != nil || !s.peers[peer.Addr().Unmap()] {
-			http.Error(w, "untrusted proxy", http.StatusForbidden)
-			return
-		}
-		certificates := r.Header.Values("X-Forwarded-Tls-Client-Cert")
-		if len(certificates) != 1 || !s.allowedClientCertificate(certificates[0]) {
-			http.Error(w, "unauthorized client certificate", http.StatusForbidden)
-			return
-		}
-	}
-	if r.Host != s.origin.Host && !(s.cfg.DevNoAuth && r.Host != "") {
-		http.Error(w, "invalid host", http.StatusForbidden)
+	id, ok := s.authorize(w, r)
+	if !ok {
 		return
-	}
-	if !s.cfg.DevNoAuth {
-		users := r.Header.Values("X-Forwarded-User")
-		if len(users) != 1 || !s.users[users[0]] {
-			http.Error(w, "unauthorized user", http.StatusForbidden)
-			return
-		}
-	}
-	if !s.cfg.DevNoAuth && len(s.proxyToken) > 0 {
-		got := sha256.Sum256([]byte(r.Header.Get("X-Term-Relay-Proxy-Token")))
-		want := sha256.Sum256(s.proxyToken)
-		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
-			http.Error(w, "invalid proxy credential", http.StatusForbidden)
-			return
-		}
 	}
 	// Only GET/HEAD HTTP routes exist; every mutation uses the checked WebSocket.
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -155,11 +131,25 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.URL.Path {
 	case "/ws":
-		if r.Method != http.MethodGet || len(r.Header.Values("Origin")) != 1 || !s.allowedOrigin(r.Header.Get("Origin")) {
-			http.Error(w, "invalid websocket origin", http.StatusForbidden)
+		if r.Method != http.MethodGet || len(r.Header.Values("Origin")) != 1 || !s.allowedOrigin(r.Header.Get("Origin")) || crossSiteFetch(r.Header) {
+			writeError(w, http.StatusForbidden, "invalid_origin")
 			return
 		}
-		s.handleWS(w, r)
+		// Verify the session-bound token before upgrading, so no daemon
+		// connection exists and no browser input is read without it.
+		tokens := r.URL.Query()["csrf"]
+		if len(tokens) != 1 || !s.validCSRF(id, tokens[0]) {
+			log.Printf("web: refused websocket for %s: invalid CSRF token", s.principal(id))
+			writeError(w, http.StatusForbidden, "invalid_csrf_token")
+			return
+		}
+		s.handleWS(w, r, id)
+	case "/api/session":
+		if crossSiteFetch(r.Header) {
+			writeError(w, http.StatusForbidden, "cross_site_request")
+			return
+		}
+		s.serveSession(w, id)
 	case "/api/health":
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
@@ -170,6 +160,74 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		s.files.ServeHTTP(w, r)
 	}
+}
+
+// authorize applies the proxy and identity boundary in order: trusted socket
+// peer, optional proxy token, exact Host, the gateway human identity, allowed
+// group, then the pinned client certificate. Identity and group-header
+// failures are 401; a well-formed non-member and a wrong certificate are 403.
+func (s *Server) authorize(w http.ResponseWriter, r *http.Request) (human, bool) {
+	if s.cfg.DevNoAuth {
+		if r.Host == "" {
+			writeError(w, http.StatusUnauthorized, "authentication_required")
+			return human{}, false
+		}
+		return human{}, true
+	}
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil || !s.peers[peer.Addr().Unmap()] {
+		writeError(w, http.StatusUnauthorized, "authentication_required")
+		return human{}, false
+	}
+	if len(s.proxyToken) > 0 {
+		got := sha256.Sum256([]byte(r.Header.Get("X-Term-Relay-Proxy-Token")))
+		want := sha256.Sum256(s.proxyToken)
+		if subtle.ConstantTimeCompare(got[:], want[:]) != 1 {
+			writeError(w, http.StatusUnauthorized, "authentication_required")
+			return human{}, false
+		}
+	}
+	if r.Host != s.origin.Host {
+		writeError(w, http.StatusUnauthorized, "authentication_required")
+		return human{}, false
+	}
+	id, ok := s.verifiedHuman(r.Header)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "authentication_required")
+		return human{}, false
+	}
+	groups, ok := parseGroups(r.Header)
+	if !ok { // A gateway contract violation, not a missing group.
+		log.Printf("web: refused %s: malformed X-Auth-Groups", id.principal())
+		writeError(w, http.StatusUnauthorized, "authentication_required")
+		return human{}, false
+	}
+	member := false
+	for _, g := range groups {
+		if s.groups[g] {
+			member = true
+			break
+		}
+	}
+	if !member { // An empty allowed_groups admits nobody.
+		log.Printf("web: refused %s: group_not_allowed", id.principal())
+		writeError(w, http.StatusForbidden, "group_not_allowed")
+		return human{}, false
+	}
+	certificates := r.Header.Values("X-Forwarded-Tls-Client-Cert")
+	if len(certificates) != 1 || !s.allowedClientCertificate(certificates[0]) {
+		log.Printf("web: refused %s: client certificate not allowed", id.principal())
+		writeError(w, http.StatusForbidden, "client_certificate_not_allowed")
+		return human{}, false
+	}
+	return id, true
+}
+
+func (s *Server) principal(id human) string {
+	if s.cfg.DevNoAuth {
+		return "dev-no-auth"
+	}
+	return id.principal()
 }
 
 func (s *Server) allowedClientCertificate(value string) bool {
@@ -197,7 +255,7 @@ func (s *Server) allowedOrigin(origin string) bool {
 
 // Every browser has one daemon connection. Disconnecting a browser closes only
 // that subscription; the independent session daemon continues owning the PTYs.
-func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, id human) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	daemon, err := s.dial(ctx)
@@ -213,6 +271,9 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer ws.CloseNow()
+	principal := s.principal(id)
+	log.Printf("web: websocket opened for %s (name %q)", principal, id.name)
+	defer log.Printf("web: websocket closed for %s", principal)
 	ws.SetReadLimit(64 << 10)
 	go func() {
 		ticker := time.NewTicker(30 * time.Second)
@@ -280,7 +341,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 		var msg sessiond.Message
 		if json.Unmarshal(data, &msg) != nil || !browserMessage(&msg) {
-			log.Printf("web: rejected browser message")
+			log.Printf("web: rejected browser message from %s", principal)
 			_ = ws.Close(websocket.StatusPolicyViolation, "invalid terminal message")
 			return
 		}

@@ -1,5 +1,5 @@
 # Traefik file-provider configuration for a native Term Relay process.
-# Replace the hostname and backend address with the intended deployment values.
+# Replace the hostname, backend address and CA path with the deployment values.
 http:
   routers:
     term-relay:
@@ -7,12 +7,27 @@ http:
       entryPoints:
         - websecure
       service: term-relay
+      # The gateway replaces client certificate headers, so the verified leaf
+      # certificate is attached after it, from this TLS connection.
       middlewares:
         - forward-auth@file
-      tls: {}
+        - term-relay-client-certificate
+      tls:
+        options: term-relay-mtls
+  middlewares:
+    term-relay-client-certificate:
+      passTLSClientCert:
+        pem: true
   services:
     term-relay:
       loadBalancer:
         passHostHeader: true
         servers:
           - url: http://BACKEND_PRIVATE_ADDRESS:8321
+tls:
+  options:
+    term-relay-mtls:
+      clientAuth:
+        caFiles:
+          - /etc/traefik/client-ca.crt
+        clientAuthType: RequireAndVerifyClientCert

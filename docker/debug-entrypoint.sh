@@ -27,7 +27,7 @@ trap 'exit 143' TERM
 trap 'exit 130' INT
 /usr/local/bin/term-relay sessiond --socket /tmp/term-relay/sessiond.sock --state /var/lib/term-relay/recovery.json &
 sessiond_pid=$!
-/usr/local/bin/term-relay serve --config /etc/term-relay/debug.toml --dev-no-auth &
+/usr/local/bin/term-relay serve --config /etc/term-relay/debug.yaml --dev-no-auth &
 web_pid=$!
 while :; do
     for pid in "$sessiond_pid" "$web_pid"; do

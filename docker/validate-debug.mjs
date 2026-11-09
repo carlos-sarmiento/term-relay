@@ -29,9 +29,11 @@ async function until(fn,timeout=10000) {
   throw new Error('timed out waiting for validation condition');
 }
 async function exited(name){await until(()=>docker('inspect','-f','{{.State.Running}}',name)==='false');return Number(docker('inspect','-f','{{.State.ExitCode}}',name));}
-function handshake(url,origin) {
+// Every WebSocket needs a session CSRF token, also in development mode.
+async function handshake(url,origin,token) {
+  if(token===undefined)token=(await (await fetch(`${url}/api/session`)).json()).token;
   return new Promise((resolve,reject)=>{
-    const req=request(`${url}/ws`,{headers:{Origin:origin,Connection:'Upgrade',Upgrade:'websocket','Sec-WebSocket-Version':'13','Sec-WebSocket-Key':'MDEyMzQ1Njc4OWFiY2RlZg=='}},res=>{res.resume();resolve(res.statusCode);});
+    const req=request(`${url}/ws${token?`?csrf=${encodeURIComponent(token)}`:''}`,{headers:{Origin:origin,Connection:'Upgrade',Upgrade:'websocket','Sec-WebSocket-Version':'13','Sec-WebSocket-Key':'MDEyMzQ1Njc4OWFiY2RlZg=='}},res=>{res.resume();resolve(res.statusCode);});
     req.on('upgrade',(res,socket)=>{socket.destroy();resolve(res.statusCode);});
     req.on('error',reject);req.setTimeout(3000,()=>req.destroy(new Error('handshake timeout')));req.end();
   });
@@ -66,26 +68,27 @@ try {
   browser=await chromium.launch({headless:true});
   for(const identity of ['1000:1000',`${randomInt(20001,60000)}:${randomInt(20001,60000)}`]) {
     const name=`${prefix}-uid-${identity.split(':')[0]}`;
-    const config=join(temp,`${name}.toml`);
+    const config=join(temp,`${name}.yaml`);
     writeFileSync(config,'# waiting for ephemeral port\n');
-    const args=['-p','127.0.0.1::8321','--mount',`type=bind,src=${config},dst=/etc/term-relay/debug.toml,readonly`,'--entrypoint','/bin/sh'];
+    const args=['-p','127.0.0.1::8321','--mount',`type=bind,src=${config},dst=/etc/term-relay/debug.yaml,readonly`,'--entrypoint','/bin/sh'];
     if(identity!=='1000:1000')args.push('--user',identity);
     // Docker may choose a new ephemeral port on every start. A test-only gate
     // waits for the exact config, then execs the real entrypoint as PID 1.
-    docker('create','--name',name,...args,image,'-c','until grep -q "^# ready" /etc/term-relay/debug.toml; do sleep 0.1; done; exec /usr/local/bin/debug-entrypoint.sh');created.push(name);
+    docker('create','--name',name,...args,image,'-c','until grep -q "^# ready" /etc/term-relay/debug.yaml; do sleep 0.1; done; exec /usr/local/bin/debug-entrypoint.sh');created.push(name);
     let url;
     const startImage=async()=>{
       writeFileSync(config,'# waiting for ephemeral port\n');
       docker('start',name);
       const port=docker('port',name,'8321/tcp').split(':').at(-1);
       url=`http://127.0.0.1:${port}`;
-      writeFileSync(config,`listen="0.0.0.0:8321"\npublic_origin="${url}"\ndev_origins=["http://localhost:18321","http://127.0.0.1:18321","http://term-relay-debug.localhost:18321","http://term-relay-debug.localhost"]\nsession_socket="/tmp/term-relay/sessiond.sock"\n# ready\n`);
+      writeFileSync(config,`listen: 0.0.0.0:8321\npublic_origin: ${url}\ndev_origins: [http://localhost:18321, http://127.0.0.1:18321, http://term-relay-debug.localhost:18321, http://term-relay-debug.localhost]\nsession_socket: /tmp/term-relay/sessiond.sock\n# ready\n`);
       await until(async()=>{try{return (await fetch(`${url}/api/health`)).ok;}catch{return false;}});
     };
     await startImage();
     for(const origin of [url,'http://localhost:18321','http://127.0.0.1:18321','http://term-relay-debug.localhost:18321','http://term-relay-debug.localhost'])assert.equal(await handshake(url,origin),101,origin);
     for(const origin of ['http://evil.test','https://localhost:18321','http://localhost:18322','null',['http://localhost:18321','http://evil.test']])assert.equal(await handshake(url,origin),403,String(origin));
-    console.log(`PASS ${identity}: direct/proxy exact origins upgrade to 101; arbitrary, wrong scheme/port, null, duplicate origins reject with 403`);
+    for(const token of ['','not-a-token'])assert.equal(await handshake(url,url,token),403,`token ${token||'missing'}`);
+    console.log(`PASS ${identity}: direct/proxy exact origins upgrade to 101; arbitrary, wrong scheme/port, null, duplicate origins and missing or invalid CSRF tokens reject with 403`);
     assert.equal(docker('exec',name,'id','-u'),identity.split(':')[0]);
     assert.equal(docker('exec',name,'id','-g'),identity.split(':')[1]);
     const context=await browser.newContext({serviceWorkers:'block'});

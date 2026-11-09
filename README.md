@@ -44,8 +44,8 @@ runtime dependency on Node, Python, an AI provider, or a browser driver.
 Go tests cover terminal replay, PTYs, workspace operations and proxy security.
 The browser test starts an isolated daemon and a temporary authenticated test
 proxy, opens two browser contexts, and exercises typing, replay, reconnection,
-layouts, renaming, workspace changes and a narrow viewport. It does not use a real
-identity provider.
+layouts, renaming, workspace changes, the WebSocket CSRF token and a narrow
+viewport. It does not use a real identity provider or proxy.
 
 ## Compact controls and appearance
 
@@ -92,20 +92,24 @@ build a checkout instead of using `go install ...@version`.
 
 ## Run behind Traefik and forward auth
 
-See [deployment/README.md](deployment/README.md). Authentication uses a Traefik
-`forward-auth@file` forward-auth middleware. Traefik performs
-login through a forward-auth service and passes its
-verified TLS client certificate to Term Relay. Term Relay only accepts requests
-from explicitly configured proxy IPs, with an explicitly allowed
-`X-Forwarded-User`, exact client-certificate SHA-256 fingerprint, and configured
-Host.
+See [deployment/README.md](deployment/README.md). Traefik requires a browser
+client certificate verified by your client CA, the gateway's
+`forward-auth@file` middleware requires an OIDC login, and a
+`passTLSClientCert` middleware then attaches the verified leaf certificate.
+Term Relay only accepts requests from explicitly configured proxy IPs for the
+configured Host. It requires the gateway's verified human identity from the
+configured `issuer`, membership in one of `allowed_groups`, and the exact pinned
+client-certificate SHA-256 fingerprint. The certificate pin is a mandatory
+second factor, not an alternative to the login.
 
-Configure [deployment/term-relay.example.toml](deployment/term-relay.example.toml),
-then run two independent processes as an unprivileged user:
+Configuration is YAML. TOML is no longer read: `serve` refuses a `.toml` path,
+and unknown keys such as the retired `allowed_users` are errors. Configure
+[deployment/term-relay.example.yaml](deployment/term-relay.example.yaml), then
+run two independent processes as an unprivileged user:
 
 ```sh
 ./bin/term-relay sessiond
-./bin/term-relay serve --config /path/to/term-relay.toml
+./bin/term-relay serve --config /path/to/term-relay.yaml
 ```
 
 Both use `$XDG_RUNTIME_DIR/term-relay/sessiond.sock`, falling back to a private
@@ -121,12 +125,14 @@ no `--no-auth`, localhost exemption or direct-login route. The backend must only
 be reachable through the configured Traefik path; use a firewall and an exact
 proxy address. An optional proxy-injected secret provides another check.
 
-WebSockets require the exact configured Origin. Healthy connections have no
-application-imposed lifetime limit; ping/pong checks detect broken connections,
-and the UI reconnects after genuine transport or service interruptions without
-restarting shells. Revocation depends on the forward-auth service's session
-policy; removing an IdP session does not close an already accepted WebSocket.
-Closing the browser tab detaches it; it does not log out of the identity provider.
+WebSockets require the exact configured Origin and a CSRF token bound to the
+gateway login session; the UI fetches a fresh token before each connection.
+Healthy connections have no application-imposed lifetime limit; ping/pong
+checks detect broken connections, and the UI reconnects after genuine transport
+or service interruptions without restarting shells. Revocation depends on
+the gateway's session policy; removing an IdP session or group membership does
+not close an already accepted WebSocket. Closing the browser tab detaches it;
+it does not log out of the identity provider.
 
 Browser terminal output cannot read or write the clipboard. Normal browser
 selection/copy/paste remains available. Ctrl+V, Ctrl+Shift+V, Alt+V, and Cmd+V

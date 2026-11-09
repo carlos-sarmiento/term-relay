@@ -5,7 +5,7 @@ After=term-relay-sessiond.service
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/term-relay serve --config %h/.config/term-relay/config.toml
+ExecStart=%h/.local/bin/term-relay serve --config %h/.config/term-relay/config.yaml
 Restart=on-failure
 RestartSec=3
 UMask=0077

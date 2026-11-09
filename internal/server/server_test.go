@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -23,9 +25,58 @@ import (
 var testClientCertificateDER = []byte("term-relay test client certificate")
 var testClientCertificateHeader = base64.StdEncoding.EncodeToString(testClientCertificateDER)
 
+const (
+	testIssuer  = "https://id.example.test"
+	testSubject = "acd0ebed-e512-46a1-81a7-5cfeb7624d59"
+	testSession = "session-one"
+)
+
+var testHuman = human{subject: testSubject, session: testSession}
+
 func testConfig() Config {
 	fingerprint := sha256.Sum256(testClientCertificateDER)
-	return Config{PublicOrigin: "https://terminal.example.test", TrustedProxyIPs: []string{"192.0.2.2"}, AllowedUsers: []string{"owner@example.test"}, AllowedClientCertificateSHA256: []string{hex.EncodeToString(fingerprint[:])}, SessionSocket: "/nonexistent"}
+	return Config{PublicOrigin: "https://terminal.example.test", TrustedProxyIPs: []string{"192.0.2.2"}, Issuer: testIssuer, AllowedGroups: []string{"admins"}, AllowedClientCertificateSHA256: []string{hex.EncodeToString(fingerprint[:])}, SessionSocket: "/nonexistent"}
+}
+
+// identityHeaders are what Traefik forwards for a signed-in human after the gateway and
+// the passTLSClientCert middleware replace any client-sent copies.
+func identityHeaders() http.Header {
+	return http.Header{
+		"X-Auth-Kind":                 {"human"},
+		"X-Auth-Issuer":               {testIssuer},
+		"X-Auth-Subject":              {testSubject},
+		"X-Auth-Session":              {testSession},
+		"X-Auth-Groups":               {"admins,allpowerful"},
+		"X-Auth-Name":                 {"Carlos%20Sarmiento%20%E6%97%A5%E6%9C%AC"},
+		"X-Auth-Email":                {"carlos@example.test"},
+		"X-Forwarded-User":            {"human:" + testSubject},
+		"X-Forwarded-Tls-Client-Cert": {testClientCertificateHeader},
+	}
+}
+
+func proxiedRequest(method, target string) *http.Request {
+	r := httptest.NewRequest(method, target, nil)
+	r.RemoteAddr = "192.0.2.2:1234"
+	r.Host = "terminal.example.test"
+	for k, v := range identityHeaders() {
+		r.Header[k] = append([]string(nil), v...)
+	}
+	return r
+}
+
+func serve(s *Server, r *http.Request) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	return w
+}
+
+func testServer(t *testing.T, cfg Config) *Server {
+	t.Helper()
+	s, err := New(cfg, fstest.MapFS{"index.html": {Data: []byte("terminal")}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
 }
 
 func TestDebugOriginsExactAndDevelopmentOnly(t *testing.T) {
@@ -34,18 +85,18 @@ func TestDebugOriginsExactAndDevelopmentOnly(t *testing.T) {
 		cfg.DevNoAuth = dev
 		cfg.DevOrigins = []string{"http://localhost:18321", "http://term-relay-debug.localhost"}
 		s := testServer(t, cfg)
+		id := testHuman
+		if dev {
+			id = human{}
+		}
+		token, _ := s.issueCSRF(id)
 		for _, origin := range []string{cfg.PublicOrigin, cfg.DevOrigins[0], cfg.DevOrigins[1], "http://evil.test", "https://localhost:18321", "http://localhost:18322", "http://localhost:18321/", "null", ""} {
-			r := httptest.NewRequest("GET", "/ws", nil)
-			r.Host = "terminal.example.test"
-			r.RemoteAddr = "192.0.2.2:1234"
-			r.Header.Set("X-Forwarded-User", "owner@example.test")
-			r.Header.Set("X-Forwarded-Tls-Client-Cert", testClientCertificateHeader)
+			r := proxiedRequest("GET", "/ws?csrf="+token)
 			r.Header.Set("Origin", origin)
-			w := httptest.NewRecorder()
-			s.ServeHTTP(w, r)
+			w := serve(s, r)
 			want := http.StatusForbidden
 			if origin == cfg.PublicOrigin || dev && (origin == cfg.DevOrigins[0] || origin == cfg.DevOrigins[1]) {
-				want = http.StatusServiceUnavailable // Passed origin check; no daemon.
+				want = http.StatusServiceUnavailable // Passed origin and token checks; no daemon.
 			}
 			if w.Code != want {
 				t.Fatalf("dev=%v origin=%q: got %d want %d", dev, origin, w.Code, want)
@@ -61,43 +112,35 @@ func TestDebugOriginsExactAndDevelopmentOnly(t *testing.T) {
 		}
 	}
 }
-func testServer(t *testing.T, cfg Config) *Server {
-	t.Helper()
-	s, err := New(cfg, fstest.MapFS{"index.html": {Data: []byte("terminal")}}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return s
-}
 
 func TestProxyBoundary(t *testing.T) {
 	s := testServer(t, testConfig())
 	for _, tc := range []struct {
-		name, peer, host, user, method, path, origin string
-		status                                       int
+		name, peer, host, groups, method, path, origin string
+		status                                         int
 	}{
-		{"authenticated", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "GET", "/", "", 200},
-		{"loopback has no exemption", "127.0.0.1:1234", "terminal.example.test", "owner@example.test", "GET", "/", "", 403},
-		{"unrelated container", "192.0.2.3:1234", "terminal.example.test", "owner@example.test", "GET", "/", "", 403},
-		{"missing identity", "192.0.2.2:1234", "terminal.example.test", "", "GET", "/", "", 403},
-		{"different user", "192.0.2.2:1234", "terminal.example.test", "other@example.test", "GET", "/", "", 403},
-		{"wrong host", "192.0.2.2:1234", "attacker.example.test", "owner@example.test", "GET", "/", "", 403},
-		{"no HTTP mutations", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "POST", "/api/update/apply", "", 405},
-		{"no AI API", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "GET", "/api/ai/status", "", 404},
-		{"cross origin websocket", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "GET", "/ws", "https://evil.example.test", 403},
-		{"missing origin websocket", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "GET", "/ws", "", 403},
-		{"null origin websocket", "192.0.2.2:1234", "terminal.example.test", "owner@example.test", "GET", "/ws", "null", 403},
+		{"authenticated", "192.0.2.2:1234", "terminal.example.test", "admins", "GET", "/", "", 200},
+		{"loopback has no exemption", "127.0.0.1:1234", "terminal.example.test", "admins", "GET", "/", "", 401},
+		{"unrelated container", "192.0.2.3:1234", "terminal.example.test", "admins", "GET", "/", "", 401},
+		{"non-member", "192.0.2.2:1234", "terminal.example.test", "family", "GET", "/", "", 403},
+		{"wrong host", "192.0.2.2:1234", "attacker.example.test", "admins", "GET", "/", "", 401},
+		{"no HTTP mutations", "192.0.2.2:1234", "terminal.example.test", "admins", "POST", "/api/update/apply", "", 405},
+		{"no AI API", "192.0.2.2:1234", "terminal.example.test", "admins", "GET", "/api/ai/status", "", 404},
+		{"cross origin websocket", "192.0.2.2:1234", "terminal.example.test", "admins", "GET", "/ws", "https://evil.example.test", 403},
+		{"missing origin websocket", "192.0.2.2:1234", "terminal.example.test", "admins", "GET", "/ws", "", 403},
+		{"null origin websocket", "192.0.2.2:1234", "terminal.example.test", "admins", "GET", "/ws", "null", 403},
+		{"websocket without token", "192.0.2.2:1234", "terminal.example.test", "admins", "GET", "/ws", "https://terminal.example.test", 403},
+		{"session token", "192.0.2.2:1234", "terminal.example.test", "admins", "GET", "/api/session", "", 200},
+		{"health", "192.0.2.2:1234", "terminal.example.test", "admins", "GET", "/api/health", "", 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest(tc.method, tc.path, nil)
+			r := proxiedRequest(tc.method, tc.path)
 			r.RemoteAddr = tc.peer
 			r.Host = tc.host
-			r.Header.Set("X-Forwarded-User", tc.user)
-			r.Header.Set("X-Forwarded-Tls-Client-Cert", testClientCertificateHeader)
+			r.Header.Set("X-Auth-Groups", tc.groups)
 			r.Header.Set("X-Forwarded-For", "192.0.2.2")
 			r.Header.Set("Origin", tc.origin)
-			w := httptest.NewRecorder()
-			s.ServeHTTP(w, r)
+			w := serve(s, r)
 			if w.Code != tc.status {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body)
 			}
@@ -111,6 +154,103 @@ func TestProxyBoundary(t *testing.T) {
 				t.Fatalf("clipboard permissions policy = %q", got)
 			}
 		})
+	}
+}
+
+func TestGatewayIdentity(t *testing.T) {
+	s := testServer(t, testConfig())
+	for _, tc := range []struct {
+		name   string
+		mutate func(http.Header)
+		status int
+	}{
+		{"verified admin", func(h http.Header) {}, 200},
+		{"forwarded user alone is not identity", func(h http.Header) {
+			for _, k := range []string{"X-Auth-Kind", "X-Auth-Issuer", "X-Auth-Subject", "X-Auth-Session", "X-Auth-Groups"} {
+				h.Del(k)
+			}
+		}, 401},
+		{"missing kind", func(h http.Header) { h.Del("X-Auth-Kind") }, 401},
+		{"agent kind", func(h http.Header) { h.Set("X-Auth-Kind", "agent") }, 401},
+		{"service kind", func(h http.Header) { h.Set("X-Auth-Kind", "service") }, 401},
+		{"duplicate kind", func(h http.Header) { h.Add("X-Auth-Kind", "human") }, 401},
+		{"missing issuer", func(h http.Header) { h.Del("X-Auth-Issuer") }, 401},
+		{"other issuer", func(h http.Header) { h.Set("X-Auth-Issuer", "https://id.evil.test") }, 401},
+		{"issuer with trailing slash", func(h http.Header) { h.Set("X-Auth-Issuer", testIssuer+"/") }, 401},
+		{"duplicate issuer", func(h http.Header) { h.Add("X-Auth-Issuer", testIssuer) }, 401},
+		{"missing subject", func(h http.Header) { h.Del("X-Auth-Subject") }, 401},
+		{"empty subject", func(h http.Header) { h.Set("X-Auth-Subject", "") }, 401},
+		{"duplicate subject", func(h http.Header) { h.Add("X-Auth-Subject", "attacker") }, 401},
+		{"missing session", func(h http.Header) { h.Del("X-Auth-Session") }, 401},
+		{"empty session", func(h http.Header) { h.Set("X-Auth-Session", "") }, 401},
+		{"duplicate session", func(h http.Header) { h.Add("X-Auth-Session", "other") }, 401},
+		{"missing groups", func(h http.Header) { h.Del("X-Auth-Groups") }, 401},
+		{"duplicate groups", func(h http.Header) { h.Add("X-Auth-Groups", "admins") }, 401},
+		{"empty group entry", func(h http.Header) { h.Set("X-Auth-Groups", "admins,") }, 401},
+		{"space in groups", func(h http.Header) { h.Set("X-Auth-Groups", "admins, allpowerful") }, 401},
+		{"repeated group", func(h http.Header) { h.Set("X-Auth-Groups", "admins,admins") }, 401},
+		{"invalid group character", func(h http.Header) { h.Set("X-Auth-Groups", "admins,a/b") }, 401},
+		{"group too long", func(h http.Header) { h.Set("X-Auth-Groups", "admins,"+strings.Repeat("g", 65)) }, 401},
+		{"too many groups", func(h http.Header) {
+			groups := []string{"admins"}
+			for i := 0; i < 32; i++ {
+				groups = append(groups, "g"+strings.Repeat("x", i))
+			}
+			h.Set("X-Auth-Groups", strings.Join(groups, ","))
+		}, 401},
+		{"thirty-two groups", func(h http.Header) {
+			groups := []string{"admins"}
+			for i := 0; i < 31; i++ {
+				groups = append(groups, "g"+strings.Repeat("x", i))
+			}
+			h.Set("X-Auth-Groups", strings.Join(groups, ","))
+		}, 200},
+		{"empty group list", func(h http.Header) { h.Set("X-Auth-Groups", "") }, 403},
+		{"other groups", func(h http.Header) { h.Set("X-Auth-Groups", "allpowerful,family") }, 403},
+		{"group match is case-sensitive", func(h http.Header) { h.Set("X-Auth-Groups", "Admins") }, 403},
+		{"member in any position", func(h http.Header) { h.Set("X-Auth-Groups", "zeta,admins") }, 200},
+		{"bad display name is ignored", func(h http.Header) { h.Set("X-Auth-Name", "%zz") }, 200},
+		{"missing client certificate", func(h http.Header) { h.Del("X-Forwarded-Tls-Client-Cert") }, 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := proxiedRequest("GET", "/")
+			tc.mutate(r.Header)
+			w := serve(s, r)
+			if w.Code != tc.status {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
+func TestEmptyAllowedGroupsAdmitsNobody(t *testing.T) {
+	for _, groups := range [][]string{nil, {}} {
+		cfg := testConfig()
+		cfg.AllowedGroups = groups
+		s := testServer(t, cfg)
+		if w := serve(s, proxiedRequest("GET", "/")); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "group_not_allowed") {
+			t.Fatalf("groups=%v status=%d body=%s", groups, w.Code, w.Body)
+		}
+	}
+}
+
+func TestDisplayName(t *testing.T) {
+	for _, tc := range []struct {
+		values []string
+		want   string
+	}{
+		{[]string{"Carlos%20Sarmiento%20%E6%97%A5%E6%9C%AC"}, "Carlos Sarmiento 日本"},
+		{[]string{"Carlos+Sarmiento"}, "Carlos+Sarmiento"},
+		{nil, ""},
+		{[]string{"a", "b"}, ""},
+		{[]string{"%zz"}, ""},
+		{[]string{"%FF"}, ""},
+		{[]string{"line%0Abreak"}, ""},
+		{[]string{strings.Repeat("a", 257)}, ""},
+	} {
+		if got := displayName(http.Header{"X-Auth-Name": tc.values}); got != tc.want {
+			t.Fatalf("displayName(%q) = %q, want %q", tc.values, got, tc.want)
+		}
 	}
 }
 
@@ -129,14 +269,9 @@ func TestClientCertificateBoundary(t *testing.T) {
 		{"duplicate headers", []string{testClientCertificateHeader, testClientCertificateHeader}, 403},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			r := httptest.NewRequest("GET", "/", nil)
-			r.RemoteAddr = "192.0.2.2:1234"
-			r.Host = "terminal.example.test"
-			r.Header.Set("X-Forwarded-User", "owner@example.test")
+			r := proxiedRequest("GET", "/")
 			r.Header["X-Forwarded-Tls-Client-Cert"] = tc.values
-			w := httptest.NewRecorder()
-			s.ServeHTTP(w, r)
-			if w.Code != tc.status {
+			if w := serve(s, r); w.Code != tc.status {
 				t.Fatalf("status=%d body=%s", w.Code, w.Body)
 			}
 		})
@@ -144,11 +279,25 @@ func TestClientCertificateBoundary(t *testing.T) {
 }
 
 func TestInvalidConfigurationFailsClosed(t *testing.T) {
-	for _, mutate := range []func(*Config){func(c *Config) { c.TrustedProxyIPs = nil }, func(c *Config) { c.AllowedUsers = nil }, func(c *Config) { c.AllowedClientCertificateSHA256 = nil }, func(c *Config) { c.AllowedClientCertificateSHA256 = []string{"invalid"} }, func(c *Config) { c.PublicOrigin = "http://terminal.example.test" }, func(c *Config) { c.PublicOrigin = "https://terminal.example.test/path" }, func(c *Config) { c.TrustedProxyIPs = []string{"192.0.2.0/24"} }, func(c *Config) { c.ProxyTokenFile = "secret" }} {
+	for name, mutate := range map[string]func(*Config){
+		"no trusted proxy":      func(c *Config) { c.TrustedProxyIPs = nil },
+		"no issuer":             func(c *Config) { c.Issuer = "" },
+		"HTTP issuer":           func(c *Config) { c.Issuer = "http://id.example.test" },
+		"relative issuer":       func(c *Config) { c.Issuer = "id.example.test" },
+		"invalid group":         func(c *Config) { c.AllowedGroups = []string{"admins", "bad group"} },
+		"empty group":           func(c *Config) { c.AllowedGroups = []string{""} },
+		"long group":            func(c *Config) { c.AllowedGroups = []string{strings.Repeat("a", 65)} },
+		"no client certificate": func(c *Config) { c.AllowedClientCertificateSHA256 = nil },
+		"invalid fingerprint":   func(c *Config) { c.AllowedClientCertificateSHA256 = []string{"invalid"} },
+		"HTTP origin":           func(c *Config) { c.PublicOrigin = "http://terminal.example.test" },
+		"origin path":           func(c *Config) { c.PublicOrigin = "https://terminal.example.test/path" },
+		"proxy CIDR":            func(c *Config) { c.TrustedProxyIPs = []string{"192.0.2.0/24"} },
+		"short proxy token":     func(c *Config) { c.ProxyTokenFile = "secret" },
+	} {
 		c := testConfig()
 		mutate(&c)
 		if _, err := New(c, fstest.MapFS{}, nil); err == nil {
-			t.Fatal("accepted unsafe/incomplete configuration")
+			t.Fatalf("%s: accepted unsafe/incomplete configuration", name)
 		}
 	}
 }
@@ -156,27 +305,182 @@ func TestInvalidConfigurationFailsClosed(t *testing.T) {
 func TestRejectSpoofedIdentityAndMissingProxyToken(t *testing.T) {
 	cfg := testConfig()
 	s := testServer(t, cfg)
-	r := httptest.NewRequest("GET", "/", nil)
-	r.Host = "terminal.example.test"
-	r.RemoteAddr = "192.0.2.2:123"
-	r.Header.Add("X-Forwarded-User", "owner@example.test")
-	r.Header.Add("X-Forwarded-User", "attacker@example.test")
-	r.Header.Set("X-Forwarded-Tls-Client-Cert", testClientCertificateHeader)
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	if w.Code != 403 {
+	r := proxiedRequest("GET", "/")
+	r.Header.Add("X-Auth-Subject", "attacker")
+	if w := serve(s, r); w.Code != 401 {
 		t.Fatal("accepted duplicate identity")
 	}
 	cfg.ProxyTokenFile = "configured"
-	s, err := New(cfg, fstest.MapFS{}, []byte(strings.Repeat("a", 32)))
+	s, err := New(cfg, fstest.MapFS{"index.html": {Data: []byte("terminal")}}, []byte(strings.Repeat("a", 32)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	r.Header.Set("X-Forwarded-User", "owner@example.test")
-	w = httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	if w.Code != 403 {
+	if w := serve(s, proxiedRequest("GET", "/")); w.Code != 401 {
 		t.Fatal("accepted missing proxy token")
+	}
+	r = proxiedRequest("GET", "/")
+	r.Header.Set("X-Term-Relay-Proxy-Token", strings.Repeat("a", 32))
+	if w := serve(s, r); w.Code != 200 {
+		t.Fatalf("rejected correct proxy token: %d", w.Code)
+	}
+}
+
+func sessionToken(t *testing.T, s *Server, mutate func(*http.Request)) string {
+	t.Helper()
+	r := proxiedRequest("GET", "/api/session")
+	if mutate != nil {
+		mutate(r)
+	}
+	w := serve(s, r)
+	if w.Code != 200 || w.Header().Get("Cache-Control") != "no-store" || w.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("session status=%d headers=%v body=%s", w.Code, w.Header(), w.Body)
+	}
+	var body struct {
+		Token     string `json:"token"`
+		ExpiresAt int64  `json:"expiresAt"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.Token == "" {
+		t.Fatalf("session body %s: %v", w.Body, err)
+	}
+	if lifetime := time.Until(time.Unix(body.ExpiresAt, 0)); lifetime < 59*time.Minute || lifetime > time.Hour {
+		t.Fatalf("token lifetime %v", lifetime)
+	}
+	return body.Token
+}
+
+func TestSessionEndpointRequiresAuthorization(t *testing.T) {
+	s := testServer(t, testConfig())
+	for name, mutate := range map[string]func(*http.Request){
+		"untrusted peer":     func(r *http.Request) { r.RemoteAddr = "192.0.2.3:1" },
+		"no identity":        func(r *http.Request) { r.Header.Del("X-Auth-Subject") },
+		"non-member":         func(r *http.Request) { r.Header.Set("X-Auth-Groups", "family") },
+		"no certificate":     func(r *http.Request) { r.Header.Del("X-Forwarded-Tls-Client-Cert") },
+		"cross-site fetch":   func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") },
+		"same-site fetch":    func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "same-site") },
+		"duplicate metadata": func(r *http.Request) { r.Header["Sec-Fetch-Site"] = []string{"same-origin", "cross-site"} },
+	} {
+		r := proxiedRequest("GET", "/api/session")
+		mutate(r)
+		w := serve(s, r)
+		if w.Code != 401 && w.Code != 403 || strings.Contains(w.Body.String(), "token") {
+			t.Fatalf("%s: status=%d body=%s", name, w.Code, w.Body)
+		}
+	}
+	sessionToken(t, s, func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "same-origin") })
+}
+
+func TestWebSocketCSRFToken(t *testing.T) {
+	cfg := testConfig()
+	s := testServer(t, cfg)
+	now := time.Now()
+	s.now = func() time.Time { return now }
+	token := sessionToken(t, s, nil)
+	other := testServer(t, cfg)
+	other.now = s.now
+	otherKey, _ := other.issueCSRF(testHuman)
+	sameHumanOtherSession, _ := s.issueCSRF(human{subject: testSubject, session: "session-two"})
+	otherHuman, _ := s.issueCSRF(human{subject: "someone-else", session: testSession})
+	raw, _ := base64.RawURLEncoding.DecodeString(token)
+	tampered := append([]byte(nil), raw...)
+	tampered[len(tampered)-1] ^= 1
+	extended := append([]byte(nil), raw...)
+	binary.BigEndian.PutUint64(extended, binary.BigEndian.Uint64(raw)+1)
+	attempt := func(query string, mutate func(*http.Request)) int {
+		r := proxiedRequest("GET", "/ws"+query)
+		r.Header.Set("Origin", cfg.PublicOrigin)
+		if mutate != nil {
+			mutate(r)
+		}
+		return serve(s, r).Code
+	}
+	for _, tc := range []struct {
+		name   string
+		query  string
+		mutate func(*http.Request)
+		status int
+	}{
+		{"valid token", "?csrf=" + token, nil, 503}, // Passed every check; no daemon.
+		{"same-origin fetch metadata", "?csrf=" + token, func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "same-origin") }, 503},
+		{"missing token", "", nil, 403},
+		{"empty token", "?csrf=", nil, 403},
+		{"duplicate token", "?csrf=" + token + "&csrf=" + token, nil, 403},
+		{"garbage token", "?csrf=not-a-token", nil, 403},
+		{"padded token", "?csrf=" + url.QueryEscape(base64.URLEncoding.EncodeToString(raw)), nil, 403},
+		{"tampered MAC", "?csrf=" + base64.RawURLEncoding.EncodeToString(tampered), nil, 403},
+		{"extended expiry", "?csrf=" + base64.RawURLEncoding.EncodeToString(extended), nil, 403},
+		{"other process key", "?csrf=" + otherKey, nil, 403},
+		{"other login session", "?csrf=" + sameHumanOtherSession, nil, 403},
+		{"other human", "?csrf=" + otherHuman, nil, 403},
+		{"token used from other session", "?csrf=" + token, func(r *http.Request) { r.Header.Set("X-Auth-Session", "session-two") }, 403},
+		{"cross-site fetch metadata", "?csrf=" + token, func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") }, 403},
+		{"cross origin with valid token", "?csrf=" + token, func(r *http.Request) { r.Header.Set("Origin", "https://evil.example.test") }, 403},
+	} {
+		if got := attempt(tc.query, tc.mutate); got != tc.status {
+			t.Fatalf("%s: got %d want %d", tc.name, got, tc.status)
+		}
+	}
+	now = now.Add(csrfTTL - time.Second)
+	if got := attempt("?csrf="+token, nil); got != 503 {
+		t.Fatalf("token rejected before expiry: %d", got)
+	}
+	now = now.Add(time.Second)
+	if got := attempt("?csrf="+token, nil); got != 403 {
+		t.Fatalf("accepted expired token: %d", got)
+	}
+}
+
+func TestLoadConfig(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	cfg, err := LoadConfig(write("config.yaml", `listen: 192.0.2.1:8321
+public_origin: https://term-relay.example.test
+trusted_proxy_ips: [192.0.2.2]
+issuer: https://id.example.test
+allowed_groups: [admins]
+allowed_client_certificate_sha256:
+  - "DB:BC:00"
+`))
+	if err != nil || cfg.Listen != "192.0.2.1:8321" || cfg.Issuer != "https://id.example.test" || len(cfg.AllowedGroups) != 1 || cfg.AllowedGroups[0] != "admins" || cfg.AllowedClientCertificateSHA256[0] != "DB:BC:00" {
+		t.Fatalf("cfg=%+v err=%v", cfg, err)
+	}
+	for name, tc := range map[string]struct{ file, content, want string }{
+		"TOML path":         {"config.toml", "listen: x\n", "TOML configuration is no longer supported"},
+		"TOML upper path":   {"config.TOML", "listen: x\n", "TOML configuration is no longer supported"},
+		"TOML content":      {"toml.yaml", "listen = \"192.0.2.1:8321\"\n", "invalid YAML"},
+		"retired key":       {"retired.yaml", "allowed_users: [human:x]\n", "allowed_users"},
+		"unknown key":       {"unknown.yaml", "issuers: https://id.example.test\n", "issuers"},
+		"empty":             {"empty.yaml", "", "empty"},
+		"several documents": {"multi.yaml", "listen: a\n---\nlisten: b\n", "single YAML document"},
+	} {
+		if _, err := LoadConfig(write(tc.file, tc.content)); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err=%v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+// The shipped examples must stay loadable and accepted by New.
+func TestShippedConfigurations(t *testing.T) {
+	for _, path := range []string{"../../deployment/term-relay.example.yaml", "../../docker/debug.yaml"} {
+		cfg, err := LoadConfig(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.SessionSocket == "" {
+			cfg.SessionSocket = "/nonexistent"
+		}
+		if strings.Contains(path, "debug") {
+			cfg.DevNoAuth = true // The debug image passes --dev-no-auth.
+		}
+		if _, err := New(cfg, fstest.MapFS{}, nil); err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
 	}
 }
 
@@ -227,6 +531,16 @@ func TestDebugOriginWebSocketUpgrades(t *testing.T) {
 	s := testServer(t, cfg)
 	httpSrv := httptest.NewServer(s)
 	defer httpSrv.Close()
+	res, err := http.Get(httpSrv.URL + "/api/session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var session struct{ Token string }
+	err = json.NewDecoder(res.Body).Decode(&session)
+	res.Body.Close()
+	if err != nil || session.Token == "" {
+		t.Fatalf("session token: %v", err)
+	}
 	for _, tc := range []struct {
 		origin string
 		status int
@@ -239,7 +553,7 @@ func TestDebugOriginWebSocketUpgrades(t *testing.T) {
 		{"http://localhost:18322", 403},
 		{"http://evil.test", 403},
 	} {
-		ws, res, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpSrv.URL, "http")+"/ws", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": []string{tc.origin}}})
+		ws, res, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpSrv.URL, "http")+"/ws?csrf="+session.Token, &websocket.DialOptions{HTTPHeader: http.Header{"Origin": []string{tc.origin}}})
 		if ws != nil {
 			ws.CloseNow()
 		}
@@ -260,8 +574,10 @@ func TestTwoBrowsersShareShellAndReconnect(t *testing.T) {
 	defer httpSrv.Close()
 	dial := func() *websocket.Conn {
 		t.Helper()
-		headers := http.Header{"Origin": []string{cfg.PublicOrigin}, "X-Forwarded-User": []string{"owner@example.test"}, "X-Forwarded-Tls-Client-Cert": []string{testClientCertificateHeader}}
-		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpSrv.URL, "http")+"/ws", &websocket.DialOptions{HTTPHeader: headers, Host: s.origin.Host})
+		headers := identityHeaders()
+		headers.Set("Origin", cfg.PublicOrigin)
+		token, _ := s.issueCSRF(testHuman)
+		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpSrv.URL, "http")+"/ws?csrf="+token, &websocket.DialOptions{HTTPHeader: headers, Host: s.origin.Host})
 		if err != nil {
 			t.Fatal(err)
 		}
