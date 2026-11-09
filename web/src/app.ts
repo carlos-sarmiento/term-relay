@@ -100,7 +100,9 @@ async function connect() {
   try { token = await sessionToken(); } catch { /* Network failures are retriable. */ }
   if (generation !== connectGeneration) return;
   if (!token) { scheduleReconnect(token === null); return; }
-  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws?csrf=${encodeURIComponent(token)}`);
+  // The token travels as a subprotocol, never in the URL, so proxy access
+  // logs do not record it. The server selects only 'term-relay.v1'.
+  const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws`, ['term-relay.v1', `csrf.${token}`]);
   socket = ws; ws.binaryType = 'arraybuffer';
   ws.onopen = () => { if (ws !== socket) return; retry = 0; status('Connected', 'online'); action(() => request({type:'list-workspaces'}))(); };
   ws.onmessage = event => {

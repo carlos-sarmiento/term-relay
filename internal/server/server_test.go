@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -91,8 +90,9 @@ func TestDebugOriginsExactAndDevelopmentOnly(t *testing.T) {
 		}
 		token, _ := s.issueCSRF(id)
 		for _, origin := range []string{cfg.PublicOrigin, cfg.DevOrigins[0], cfg.DevOrigins[1], "http://evil.test", "https://localhost:18321", "http://localhost:18322", "http://localhost:18321/", "null", ""} {
-			r := proxiedRequest("GET", "/ws?csrf="+token)
+			r := proxiedRequest("GET", "/ws")
 			r.Header.Set("Origin", origin)
+			r.Header.Set("Sec-WebSocket-Protocol", "term-relay.v1, csrf."+token)
 			w := serve(s, r)
 			want := http.StatusForbidden
 			if origin == cfg.PublicOrigin || dev && (origin == cfg.DevOrigins[0] || origin == cfg.DevOrigins[1]) {
@@ -385,46 +385,60 @@ func TestWebSocketCSRFToken(t *testing.T) {
 	tampered[len(tampered)-1] ^= 1
 	extended := append([]byte(nil), raw...)
 	binary.BigEndian.PutUint64(extended, binary.BigEndian.Uint64(raw)+1)
-	attempt := func(query string, mutate func(*http.Request)) int {
-		r := proxiedRequest("GET", "/ws"+query)
+	offer := func(token string) []string { return []string{"term-relay.v1, csrf." + token} }
+	attempt := func(path string, protocols []string, mutate func(*http.Request)) int {
+		r := proxiedRequest("GET", path)
 		r.Header.Set("Origin", cfg.PublicOrigin)
+		r.Header["Sec-Websocket-Protocol"] = protocols
 		if mutate != nil {
 			mutate(r)
 		}
 		return serve(s, r).Code
 	}
 	for _, tc := range []struct {
-		name   string
-		query  string
-		mutate func(*http.Request)
-		status int
+		name      string
+		path      string
+		protocols []string
+		mutate    func(*http.Request)
+		status    int
 	}{
-		{"valid token", "?csrf=" + token, nil, 503}, // Passed every check; no daemon.
-		{"same-origin fetch metadata", "?csrf=" + token, func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "same-origin") }, 503},
-		{"missing token", "", nil, 403},
-		{"empty token", "?csrf=", nil, 403},
-		{"duplicate token", "?csrf=" + token + "&csrf=" + token, nil, 403},
-		{"garbage token", "?csrf=not-a-token", nil, 403},
-		{"padded token", "?csrf=" + url.QueryEscape(base64.URLEncoding.EncodeToString(raw)), nil, 403},
-		{"tampered MAC", "?csrf=" + base64.RawURLEncoding.EncodeToString(tampered), nil, 403},
-		{"extended expiry", "?csrf=" + base64.RawURLEncoding.EncodeToString(extended), nil, 403},
-		{"other process key", "?csrf=" + otherKey, nil, 403},
-		{"other login session", "?csrf=" + sameHumanOtherSession, nil, 403},
-		{"other human", "?csrf=" + otherHuman, nil, 403},
-		{"token used from other session", "?csrf=" + token, func(r *http.Request) { r.Header.Set("X-Auth-Session", "session-two") }, 403},
-		{"cross-site fetch metadata", "?csrf=" + token, func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") }, 403},
-		{"cross origin with valid token", "?csrf=" + token, func(r *http.Request) { r.Header.Set("Origin", "https://evil.example.test") }, 403},
+		{"valid token", "/ws", offer(token), nil, 503}, // Passed every check; no daemon.
+		{"token first", "/ws", []string{"csrf." + token + ",term-relay.v1"}, nil, 503},
+		{"separate header lines", "/ws", []string{"term-relay.v1", "csrf." + token}, nil, 503},
+		{"same-origin fetch metadata", "/ws", offer(token), func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "same-origin") }, 503},
+		{"no protocols", "/ws", nil, nil, 403},
+		{"version only", "/ws", []string{"term-relay.v1"}, nil, 403},
+		{"token without version", "/ws", []string{"csrf." + token}, nil, 403},
+		{"duplicate version", "/ws", []string{"term-relay.v1, term-relay.v1, csrf." + token}, nil, 403},
+		{"version case differs", "/ws", []string{"Term-Relay.V1, csrf." + token}, nil, 403},
+		{"unknown extra protocol", "/ws", []string{"term-relay.v1, chat, csrf." + token}, nil, 403},
+		{"empty token", "/ws", offer(""), nil, 403},
+		{"duplicate token", "/ws", []string{"term-relay.v1, csrf." + token + ", csrf." + token}, nil, 403},
+		{"two different tokens", "/ws", []string{"term-relay.v1, csrf." + token + ", csrf." + otherKey}, nil, 403},
+		{"query-string-only token", "/ws?csrf=" + token, nil, nil, 403},
+		{"query-string token with version", "/ws?csrf=" + token, []string{"term-relay.v1"}, nil, 403},
+		{"any query is refused", "/ws?csrf=" + token, offer(token), nil, 403},
+		{"garbage token", "/ws", offer("not-a-token"), nil, 403},
+		{"padded token", "/ws", offer(base64.URLEncoding.EncodeToString(raw)), nil, 403},
+		{"tampered MAC", "/ws", offer(base64.RawURLEncoding.EncodeToString(tampered)), nil, 403},
+		{"extended expiry", "/ws", offer(base64.RawURLEncoding.EncodeToString(extended)), nil, 403},
+		{"other process key", "/ws", offer(otherKey), nil, 403},
+		{"other login session", "/ws", offer(sameHumanOtherSession), nil, 403},
+		{"other human", "/ws", offer(otherHuman), nil, 403},
+		{"token used from other session", "/ws", offer(token), func(r *http.Request) { r.Header.Set("X-Auth-Session", "session-two") }, 403},
+		{"cross-site fetch metadata", "/ws", offer(token), func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") }, 403},
+		{"cross origin with valid token", "/ws", offer(token), func(r *http.Request) { r.Header.Set("Origin", "https://evil.example.test") }, 403},
 	} {
-		if got := attempt(tc.query, tc.mutate); got != tc.status {
+		if got := attempt(tc.path, tc.protocols, tc.mutate); got != tc.status {
 			t.Fatalf("%s: got %d want %d", tc.name, got, tc.status)
 		}
 	}
 	now = now.Add(csrfTTL - time.Second)
-	if got := attempt("?csrf="+token, nil); got != 503 {
+	if got := attempt("/ws", offer(token), nil); got != 503 {
 		t.Fatalf("token rejected before expiry: %d", got)
 	}
 	now = now.Add(time.Second)
-	if got := attempt("?csrf="+token, nil); got != 403 {
+	if got := attempt("/ws", offer(token), nil); got != 403 {
 		t.Fatalf("accepted expired token: %d", got)
 	}
 }
@@ -553,7 +567,10 @@ func TestDebugOriginWebSocketUpgrades(t *testing.T) {
 		{"http://localhost:18322", 403},
 		{"http://evil.test", 403},
 	} {
-		ws, res, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpSrv.URL, "http")+"/ws?csrf="+session.Token, &websocket.DialOptions{HTTPHeader: http.Header{"Origin": []string{tc.origin}}})
+		ws, res, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpSrv.URL, "http")+"/ws", &websocket.DialOptions{HTTPHeader: http.Header{"Origin": []string{tc.origin}}, Subprotocols: []string{"term-relay.v1", "csrf." + session.Token}})
+		if ws != nil && ws.Subprotocol() != "term-relay.v1" {
+			t.Fatalf("origin=%q selected subprotocol %q", tc.origin, ws.Subprotocol())
+		}
 		if ws != nil {
 			ws.CloseNow()
 		}
@@ -577,9 +594,13 @@ func TestTwoBrowsersShareShellAndReconnect(t *testing.T) {
 		headers := identityHeaders()
 		headers.Set("Origin", cfg.PublicOrigin)
 		token, _ := s.issueCSRF(testHuman)
-		ws, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpSrv.URL, "http")+"/ws?csrf="+token, &websocket.DialOptions{HTTPHeader: headers, Host: s.origin.Host})
+		ws, res, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpSrv.URL, "http")+"/ws", &websocket.DialOptions{HTTPHeader: headers, Host: s.origin.Host, Subprotocols: []string{"term-relay.v1", "csrf." + token}})
 		if err != nil {
 			t.Fatal(err)
+		}
+		// The response selects only the version protocol and never echoes the token.
+		if got := res.Header.Values("Sec-WebSocket-Protocol"); len(got) != 1 || got[0] != "term-relay.v1" || ws.Subprotocol() != "term-relay.v1" {
+			t.Fatalf("selected subprotocol %q", got)
 		}
 		t.Cleanup(func() { ws.CloseNow() })
 		return ws

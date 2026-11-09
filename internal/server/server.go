@@ -135,10 +135,12 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "invalid_origin")
 			return
 		}
-		// Verify the session-bound token before upgrading, so no daemon
-		// connection exists and no browser input is read without it.
-		tokens := r.URL.Query()["csrf"]
-		if len(tokens) != 1 || !s.validCSRF(id, tokens[0]) {
+		// The token travels as a subprotocol, never in the URL, because proxy
+		// access logs record request paths with query strings. Verify it before
+		// upgrading, so no daemon connection exists and no input is read
+		// without it.
+		token, ok := csrfFromProtocols(r.Header)
+		if r.URL.RawQuery != "" || !ok || !s.validCSRF(id, token) {
 			log.Printf("web: refused websocket for %s: invalid CSRF token", s.principal(id))
 			writeError(w, http.StatusForbidden, "invalid_csrf_token")
 			return
@@ -266,11 +268,16 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request, id human) {
 	defer daemon.Close()
 	// ServeHTTP already checks the entire Origin exactly, including its scheme
 	// and port. Do not reinterpret configured origins as wildcard patterns.
-	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
+	// Echo only the version protocol; the CSRF token is never selected.
+	ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{wsProtocol}, InsecureSkipVerify: true, CompressionMode: websocket.CompressionDisabled})
 	if err != nil {
 		return
 	}
 	defer ws.CloseNow()
+	if ws.Subprotocol() != wsProtocol {
+		_ = ws.Close(websocket.StatusPolicyViolation, "unsupported protocol")
+		return
+	}
 	principal := s.principal(id)
 	log.Printf("web: websocket opened for %s (name %q)", principal, id.name)
 	defer log.Printf("web: websocket closed for %s", principal)

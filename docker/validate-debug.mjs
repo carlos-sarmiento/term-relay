@@ -33,7 +33,9 @@ async function exited(name){await until(()=>docker('inspect','-f','{{.State.Runn
 async function handshake(url,origin,token) {
   if(token===undefined)token=(await (await fetch(`${url}/api/session`)).json()).token;
   return new Promise((resolve,reject)=>{
-    const req=request(`${url}/ws${token?`?csrf=${encodeURIComponent(token)}`:''}`,{headers:{Origin:origin,Connection:'Upgrade',Upgrade:'websocket','Sec-WebSocket-Version':'13','Sec-WebSocket-Key':'MDEyMzQ1Njc4OWFiY2RlZg=='}},res=>{res.resume();resolve(res.statusCode);});
+    const headers={Origin:origin,Connection:'Upgrade',Upgrade:'websocket','Sec-WebSocket-Version':'13','Sec-WebSocket-Key':'MDEyMzQ1Njc4OWFiY2RlZg=='};
+    if(token)headers['Sec-WebSocket-Protocol']=`term-relay.v1, csrf.${token}`;
+    const req=request(`${url}/ws`,{headers},res=>{res.resume();resolve(res.statusCode);});
     req.on('upgrade',(res,socket)=>{socket.destroy();resolve(res.statusCode);});
     req.on('error',reject);req.setTimeout(3000,()=>req.destroy(new Error('handshake timeout')));req.end();
   });

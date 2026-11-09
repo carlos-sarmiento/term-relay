@@ -29,14 +29,26 @@ try {
   await pageA.waitForURL('**/?workspace=main');
   // The WebSocket requires the session-bound CSRF token from /api/session.
   const csrf=await pageA.evaluate(async()=>{
-    const attempt=query=>new Promise(resolve=>{const ws=new WebSocket(`ws://${location.host}/ws${query}`);ws.onopen=()=>{ws.close();resolve('open');};ws.onclose=()=>resolve('refused');});
-    const response=await fetch('/api/session',{cache:'no-store'});const {token,expiresAt}=await response.json();
+    const attempt=(query,protocols)=>new Promise(resolve=>{let ws;try{ws=protocols?new WebSocket(`ws://${location.host}/ws${query}`,protocols):new WebSocket(`ws://${location.host}/ws${query}`);}catch(e){resolve(`throws ${e.name}`);return;}ws.onopen=()=>{const selected=ws.protocol;ws.close();resolve(`open ${selected}`);};ws.onclose=()=>resolve('refused');});
+    const session=async()=>{const response=await fetch('/api/session',{cache:'no-store'});return {cache:response.headers.get('cache-control'),...await response.json()};};
+    const {cache,token,expiresAt}=await session();
     const flip=token.slice(0,20)+(token[20]==='A'?'B':'A')+token.slice(21);
-    return {cache:response.headers.get('cache-control'),lifetime:expiresAt-Date.now()/1000,missing:await attempt(''),invalid:await attempt('?csrf=not-a-token'),tampered:await attempt('?csrf='+flip),duplicate:await attempt(`?csrf=${token}&csrf=${token}`),valid:await attempt('?csrf='+encodeURIComponent(token))};
+    return {cache,lifetime:expiresAt-Date.now()/1000,results:{
+      none:await attempt(''),
+      missing:await attempt('',['term-relay.v1']),
+      versionMissing:await attempt('',[`csrf.${token}`]),
+      invalid:await attempt('',['term-relay.v1','csrf.not-a-token']),
+      tampered:await attempt('',['term-relay.v1',`csrf.${flip}`]),
+      // Browsers refuse identical protocol entries; Go tests cover exact repeats.
+      duplicate:await attempt('',['term-relay.v1',`csrf.${token}`,`csrf.${flip}`]),
+      queryOnly:await attempt(`?csrf=${token}`),
+      queryWithVersion:await attempt(`?csrf=${token}`,['term-relay.v1']),
+      valid:await attempt('',['term-relay.v1',`csrf.${token}`]),
+    }};
   });
   assert.equal(csrf.cache,'no-store');assert.ok(csrf.lifetime>3500&&csrf.lifetime<=3601,JSON.stringify(csrf));
-  assert.deepEqual([csrf.missing,csrf.invalid,csrf.tampered,csrf.duplicate,csrf.valid],['refused','refused','refused','refused','open']);
-  console.log('PASS: WebSockets without a valid, single session CSRF token are refused');
+  assert.deepEqual(csrf.results,{none:'refused',missing:'refused',versionMissing:'refused',invalid:'refused',tampered:'refused',duplicate:'refused',queryOnly:'refused',queryWithVersion:'refused',valid:'open term-relay.v1'});
+  console.log('PASS: WebSockets need exactly one valid session CSRF subprotocol; missing, invalid, tampered, duplicate and query-string tokens are refused');
   assert.equal(await pageA.evaluate(()=>document.documentElement.dataset.theme),'ayu-light');
   await pageA.getByRole('button',{name:'Open terminal',exact:true}).click();
   await pageA.locator('.pane').waitFor();

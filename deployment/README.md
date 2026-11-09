@@ -122,11 +122,16 @@ WebSocket at `/ws`. Opening it requires:
   sibling-domain Origins are rejected;
 - no cross-site Fetch Metadata (`Sec-Fetch-Site` other than `same-origin`,
   when sent);
-- exactly one `csrf` query parameter holding a valid token.
+- a `Sec-WebSocket-Protocol` offer of exactly `term-relay.v1` and one
+  `csrf.<token>` entry holding a valid token, and nothing else;
+- no query string. The token never travels in the URL, because Traefik's
+  access log records request paths with query strings.
 
-The UI fetches a token from GET `/api/session` right before each connection
-attempt. That endpoint passes the same checks as every other route. The token
-is base64url of an expiry (Unix seconds) and
+The server selects and echoes only `term-relay.v1`, never the token. The UI
+fetches a token from GET `/api/session` right before each connection attempt
+and opens `new WebSocket(url, ['term-relay.v1', 'csrf.<token>'])`. That
+endpoint passes the same checks as every other route. The token is base64url
+of an expiry (Unix seconds) and
 HMAC-SHA256(key, origin | issuer | subject | session | expiry), valid for one
 hour. The key is 32 random bytes generated at process start and never logged
 or stored, so restarting `term-relay-web` invalidates all tokens and the UI

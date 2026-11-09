@@ -27,7 +27,7 @@ try {
     };
     window.WebSocket=class {
       static OPEN=1; readyState=0; sent=[]; closes=0;
-      constructor(url){const u=new URL(url);if(u.pathname==='/ws'){this.csrf=u.searchParams.getAll('csrf');window.connections.push(this);}}
+      constructor(url,protocols){const u=new URL(url);if(u.pathname==='/ws'){this.search=u.search;this.protocols=protocols;window.connections.push(this);}}
       send(data){this.sent.push(data);}
       close(){this.closes++;this.readyState=3;this.onclose?.({});}
     };
@@ -41,7 +41,7 @@ try {
     const tick=()=>new Promise(resolve=>requestAnimationFrame(()=>setTimeout(resolve,0)));
     const write=(p,text)=>new Promise(resolve=>p.term.write(text,resolve));
     const ws=window.connections[0]; ws.readyState=1; ws.onopen();
-    check(window.sessionRequests===1&&ws.csrf.length===1&&ws.csrf[0]==='test-token','websocket carries the CSRF token fetched just before it');
+    check(window.sessionRequests===1&&ws.search===''&&JSON.stringify(ws.protocols)===JSON.stringify(['term-relay.v1','csrf.test-token']),'websocket offers the CSRF token fetched just before it as a subprotocol, not in the URL');
     ws.onmessage({data:JSON.stringify({type:'workspace-list',workspaces:[],cid:1})});
     const composition=(panes)=>a.receive({type:'composition',workspaceId:'w1',panes});
     composition([{paneId:1}]);

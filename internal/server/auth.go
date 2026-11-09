@@ -109,6 +109,34 @@ func crossSiteFetch(h http.Header) bool {
 	return len(values) != 1 || values[0] != "same-origin"
 }
 
+// WebSocket subprotocols. The browser offers wsProtocol and csrfProtocolPrefix
+// followed by its token; the server selects and echoes only wsProtocol.
+const (
+	wsProtocol         = "term-relay.v1"
+	csrfProtocolPrefix = "csrf."
+)
+
+// csrfFromProtocols returns the token from Sec-WebSocket-Protocol. The offer
+// must contain exactly wsProtocol and one csrf entry, and nothing else.
+func csrfFromProtocols(h http.Header) (string, bool) {
+	token, tokens, versions := "", 0, 0
+	for _, line := range h.Values("Sec-WebSocket-Protocol") {
+		for _, offered := range strings.Split(line, ",") {
+			offered = strings.TrimSpace(offered)
+			switch {
+			case offered == wsProtocol:
+				versions++
+			case strings.HasPrefix(offered, csrfProtocolPrefix):
+				tokens++
+				token = strings.TrimPrefix(offered, csrfProtocolPrefix)
+			default:
+				return "", false
+			}
+		}
+	}
+	return token, tokens == 1 && versions == 1
+}
+
 // csrfMAC binds a token to this origin, the gateway issuer, the human and the
 // gateway login session. Fields are length-prefixed so none can bleed into
 // another, and the label separates this from any future token use.
