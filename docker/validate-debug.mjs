@@ -72,6 +72,8 @@ try {
     const name=`${prefix}-uid-${identity.split(':')[0]}`;
     const config=join(temp,`${name}.yaml`);
     writeFileSync(config,'# waiting for ephemeral port\n');
+    // The arbitrary-UID identity must read this bind mount whatever the host umask.
+    chmodSync(config,0o644);
     const args=['-p','127.0.0.1::8321','--mount',`type=bind,src=${config},dst=/etc/term-relay/debug.yaml,readonly`,'--entrypoint','/bin/sh'];
     if(identity!=='1000:1000')args.push('--user',identity);
     // Docker may choose a new ephemeral port on every start. A test-only gate

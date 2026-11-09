@@ -3,6 +3,7 @@ package sessiond
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -85,6 +86,44 @@ func TestRecoveryRestoresFreshShellWithoutCommandExecution(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("missing restored shell")
+	}
+}
+
+func TestRecoveryEncodesEmptyListsAsArrays(t *testing.T) {
+	s, socket, done, cancel := startTestServer(t)
+	defer func() { cancel(); <-done; s.ClosePanes() }()
+	// The cold-start default workspace exists with no panes.
+	c := dialMust(t, socket)
+	writeControlMust(t, c, &Message{Type: TypeListWorkspaces})
+	readControlUntil(t, c, TypeWorkspaceList)
+	path := filepath.Join(t.TempDir(), "recovery.json")
+	if err := s.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state struct {
+		Workspaces []struct {
+			Panes   json.RawMessage `json:"panes"`
+			Layouts json.RawMessage `json:"layouts"`
+		} `json:"workspaces"`
+	}
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatal(err)
+	}
+	if len(state.Workspaces) == 0 {
+		t.Fatalf("no workspaces saved: %s", raw)
+	}
+	for _, ws := range state.Workspaces {
+		if string(ws.Panes) != "[]" || string(ws.Layouts) != "{}" {
+			t.Fatalf("empty workspace lists must be [] and {}: %s", raw)
+		}
+	}
+	restored, _ := NewServer("not-started")
+	if err := restored.Restore(path); err != nil {
+		t.Fatal(err)
 	}
 }
 

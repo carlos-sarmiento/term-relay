@@ -33,9 +33,12 @@ func (s *Server) Save(path string) error {
 	}
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
-	state := recoveryState{Version: 1}
-	for _, ws := range s.reg.snapshotView() {
-		w := recoveryWorkspace{Name: ws.Name, Theme: ws.Theme, Layouts: ws.Layout}
+	// Lists are always encoded as JSON arrays: the cold-start default workspace
+	// legitimately has no panes, and a nil slice would be written as null.
+	views := s.reg.snapshotView()
+	state := recoveryState{Version: 1, Workspaces: make([]recoveryWorkspace, 0, len(views))}
+	for _, ws := range views {
+		w := recoveryWorkspace{Name: ws.Name, Theme: ws.Theme, Layouts: ws.Layout, Panes: make([]recoveryPane, 0, len(ws.Panes))}
 		for _, p := range ws.Panes {
 			// Capture the title and its ownership in the same pane snapshot.
 			p.mu.Lock()
