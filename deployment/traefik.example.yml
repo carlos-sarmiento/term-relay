@@ -7,17 +7,10 @@ http:
       entryPoints:
         - websecure
       service: term-relay
-      # The gateway replaces client certificate headers, so the verified leaf
-      # certificate is attached after it, from this TLS connection.
       middlewares:
         - forward-auth@file
-        - term-relay-client-certificate
       tls:
         options: term-relay-mtls
-  middlewares:
-    term-relay-client-certificate:
-      passTLSClientCert:
-        pem: true
   services:
     term-relay:
       loadBalancer:

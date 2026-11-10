@@ -93,17 +93,16 @@ build a checkout instead of using `go install ...@version`.
 ## Run behind Traefik and forward auth
 
 See [deployment/README.md](deployment/README.md). Traefik requires a browser
-client certificate verified by your client CA, the gateway's
-`forward-auth@file` middleware requires an OIDC login, and a
-`passTLSClientCert` middleware then attaches the verified leaf certificate.
-Term Relay only accepts requests from explicitly configured proxy IPs for the
-configured Host. It requires the gateway's verified human identity from the
-configured `issuer`, membership in one of `allowed_groups`, and the exact pinned
-client-certificate SHA-256 fingerprint. The certificate pin is a mandatory
-second factor, not an alternative to the login.
+client certificate verified by your client CA, and the gateway's
+`forward-auth@file` middleware requires an OIDC login. Term Relay only
+accepts requests from explicitly configured proxy IPs for the configured Host.
+It requires the gateway's verified human identity from the configured
+`issuer` and membership in one of `allowed_groups`. It does not pin or read
+client certificates.
 
 Configuration is YAML. TOML is no longer read: `serve` refuses a `.toml` path,
-and unknown keys such as the retired `allowed_users` are errors. Configure
+and unknown keys such as the retired `allowed_users` and
+`allowed_client_certificate_sha256` are errors. Configure
 [deployment/term-relay.example.yaml](deployment/term-relay.example.yaml), then
 run two independent processes as an unprivileged user:
 

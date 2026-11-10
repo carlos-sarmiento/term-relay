@@ -3,7 +3,7 @@
 A typical deployment uses this chain:
 
 ```text
-Browser → Traefik (mutual TLS + forward-auth@file + passTLSClientCert)
+Browser → Traefik (mutual TLS + forward-auth@file)
         → Term Relay web → private Unix socket → PTYs
 ```
 
@@ -12,10 +12,9 @@ Browser → Traefik (mutual TLS + forward-auth@file + passTLSClientCert)
 - `forward-auth@file` requires an OIDC login through the forward-auth
   service. Traefik strips client copies of the managed `X-Auth-*` identity
   headers at its entrypoint and inserts the gateway's values.
-- A `passTLSClientCert` middleware placed **after** the gateway attaches the
-  verified certificate from this TLS connection as
-  `X-Forwarded-Tls-Client-Cert`. The gateway replaces client certificate
-  headers, so the order matters.
+
+Client certificates are verified only by Traefik. Term Relay does not pin or
+read them; any certificate your client CA root verifies passes the TLS handshake.
 
 ## Configuration
 
@@ -23,17 +22,20 @@ Configuration is a single YAML document; see
 [term-relay.example.yaml](term-relay.example.yaml). Unknown keys are errors, and
 `serve` refuses a `.toml` path. The keys are:
 
-| Key                                 | Meaning                                               |
-| ----------------------------------- | ----------------------------------------------------- |
-| `listen`                            | Backend address; defaults to `127.0.0.1:8321`.        |
-| `public_origin`                     | Exact HTTPS origin; the only WebSocket Origin.        |
-| `trusted_proxy_ips`                 | Exact TCP peer addresses of Traefik. Required.        |
-| `issuer`                            | Exact `X-Auth-Issuer` for humans. Required.           |
-| `allowed_groups`                    | IdP groups admitted. Empty admits nobody.             |
-| `allowed_client_certificate_sha256` | Pinned client-certificate fingerprints. Required.     |
-| `proxy_token_file`                  | Optional secret Traefik injects after authentication. |
-| `session_socket`                    | Daemon socket; defaults under `$XDG_RUNTIME_DIR`.     |
-| `dev_origins`, `dev_no_auth`        | Isolated debug image only.                            |
+| Key                          | Meaning                                               |
+| ---------------------------- | ----------------------------------------------------- |
+| `listen`                     | Backend address; defaults to `127.0.0.1:8321`.        |
+| `public_origin`              | Exact HTTPS origin; the only WebSocket Origin.        |
+| `trusted_proxy_ips`          | Exact TCP peer addresses of Traefik. Required.        |
+| `issuer`                     | Exact `X-Auth-Issuer` for humans. Required.           |
+| `allowed_groups`             | IdP groups admitted. Empty admits nobody.             |
+| `proxy_token_file`           | Optional secret Traefik injects after authentication. |
+| `session_socket`             | Daemon socket; defaults under `$XDG_RUNTIME_DIR`.     |
+| `dev_origins`, `dev_no_auth` | Isolated debug image only.                            |
+
+The retired `allowed_client_certificate_sha256` key is an unknown key, so a
+configuration that still contains it fails at startup. Remove it in the same
+deployment that installs this release.
 
 For example:
 
@@ -43,8 +45,6 @@ public_origin: https://term-relay.example.test
 trusted_proxy_ips: [192.0.2.2]
 issuer: https://id.example.test
 allowed_groups: [admins]
-allowed_client_certificate_sha256:
-  - "<SHA-256 fingerprint of the browser client certificate>"
 ```
 
 The binary that reads YAML cannot read the old TOML file, and older binaries
@@ -63,7 +63,7 @@ socket or privileged host access just to reach host terminals.
    `/usr/local/bin/term-relay` or in the user's `.local/bin`.
 2. Copy `term-relay.example.yaml` to a private configuration file, such as the
    user's `.config/term-relay/config.yaml`. Set the actual public HTTPS origin,
-   issuer, allowed groups and client-certificate fingerprint.
+   issuer and allowed groups.
 3. Verify the source IP of the Traefik hop that reaches the native backend.
    Configure only that exact address. Keep port 8321 restricted to that peer
    in the host firewall; do not expose it to the LAN or Internet generally.
@@ -94,17 +94,15 @@ Term Relay checks every request in this order:
 4. Exactly one well-formed `X-Auth-Groups` (comma-separated, no spaces, each
    name matching `^[A-Za-z0-9._:-]{1,64}$`, no repeats, at most 32) that
    contains a group from `allowed_groups`, matched exactly and case-sensitively.
-5. Exactly one `X-Forwarded-Tls-Client-Cert` whose leaf certificate matches an
-   allowed SHA-256 fingerprint.
 
 Failures of steps 1 to 4, including a missing or malformed group header, get
 401. A well-formed group list without an allowed group gets 403
-(`group_not_allowed`), as does a missing or unknown client certificate.
+(`group_not_allowed`).
 `X-Forwarded-User` and `X-Auth-Email` are ignored for authorization. Logs name
 the human as `human:<subject>`, with the decoded `X-Auth-Name` as a label.
 
 These headers are only proof because Traefik replaces them. A router that omits
-the gateway middleware or `passTLSClientCert`, or a host that lets other peers
+the gateway middleware, or a host that lets other peers
 reach the backend, breaks the boundary even if the application still sees a
 trusted proxy IP.
 

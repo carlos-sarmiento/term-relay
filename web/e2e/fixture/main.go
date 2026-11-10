@@ -5,9 +5,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -79,9 +77,7 @@ func run() error {
 		return err
 	}
 	session := hex.EncodeToString(sessionBytes)
-	certificate := []byte("term-relay browser test certificate")
-	fingerprint := sha256.Sum256(certificate)
-	handler, err := server.New(server.Config{PublicOrigin: origin, TrustedProxyIPs: []string{"127.0.0.1"}, Issuer: "https://id.example.test", AllowedGroups: []string{"admins"}, AllowedClientCertificateSHA256: []string{hex.EncodeToString(fingerprint[:])}, SessionSocket: socket, ProxyTokenFile: "test-only"}, assets, []byte(secret))
+	handler, err := server.New(server.Config{PublicOrigin: origin, TrustedProxyIPs: []string{"127.0.0.1"}, Issuer: "https://id.example.test", AllowedGroups: []string{"admins"}, SessionSocket: socket, ProxyTokenFile: "test-only"}, assets, []byte(secret))
 	if err != nil {
 		return err
 	}
@@ -106,7 +102,6 @@ func run() error {
 		r.Header.Set("X-Auth-Session", session)
 		r.Header.Set("X-Auth-Groups", "admins,browser-testers")
 		r.Header.Set("X-Auth-Name", "Browser%20Test")
-		r.Header.Set("X-Forwarded-Tls-Client-Cert", base64.StdEncoding.EncodeToString(certificate))
 		r.Header.Set("X-Term-Relay-Proxy-Token", secret)
 		proxy.ServeHTTP(w, r)
 	}))

@@ -2,10 +2,8 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -17,12 +15,10 @@ import (
 	"testing/fstest"
 	"time"
 
-	"github.com/coder/websocket"
 	"term-relay/internal/sessiond"
-)
 
-var testClientCertificateDER = []byte("term-relay test client certificate")
-var testClientCertificateHeader = base64.StdEncoding.EncodeToString(testClientCertificateDER)
+	"github.com/coder/websocket"
+)
 
 const (
 	testIssuer  = "https://id.example.test"
@@ -33,23 +29,21 @@ const (
 var testHuman = human{subject: testSubject, session: testSession}
 
 func testConfig() Config {
-	fingerprint := sha256.Sum256(testClientCertificateDER)
-	return Config{PublicOrigin: "https://terminal.example.test", TrustedProxyIPs: []string{"192.0.2.2"}, Issuer: testIssuer, AllowedGroups: []string{"admins"}, AllowedClientCertificateSHA256: []string{hex.EncodeToString(fingerprint[:])}, SessionSocket: "/nonexistent"}
+	return Config{PublicOrigin: "https://terminal.example.test", TrustedProxyIPs: []string{"192.0.2.2"}, Issuer: testIssuer, AllowedGroups: []string{"admins"}, SessionSocket: "/nonexistent"}
 }
 
-// identityHeaders are what Traefik forwards for a signed-in human after the gateway and
-// the passTLSClientCert middleware replace any client-sent copies.
+// identityHeaders are what Traefik forwards for a signed-in human after the gateway
+// replaces any client-sent copies.
 func identityHeaders() http.Header {
 	return http.Header{
-		"X-Auth-Kind":                 {"human"},
-		"X-Auth-Issuer":               {testIssuer},
-		"X-Auth-Subject":              {testSubject},
-		"X-Auth-Session":              {testSession},
-		"X-Auth-Groups":               {"admins,allpowerful"},
-		"X-Auth-Name":                 {"Carlos%20Sarmiento%20%E6%97%A5%E6%9C%AC"},
-		"X-Auth-Email":                {"carlos@example.test"},
-		"X-Forwarded-User":            {"human:" + testSubject},
-		"X-Forwarded-Tls-Client-Cert": {testClientCertificateHeader},
+		"X-Auth-Kind":      {"human"},
+		"X-Auth-Issuer":    {testIssuer},
+		"X-Auth-Subject":   {testSubject},
+		"X-Auth-Session":   {testSession},
+		"X-Auth-Groups":    {"admins,allpowerful"},
+		"X-Auth-Name":      {"Carlos%20Sarmiento%20%E6%97%A5%E6%9C%AC"},
+		"X-Auth-Email":     {"carlos@example.test"},
+		"X-Forwarded-User": {"human:" + testSubject},
 	}
 }
 
@@ -210,7 +204,9 @@ func TestGatewayIdentity(t *testing.T) {
 		{"group match is case-sensitive", func(h http.Header) { h.Set("X-Auth-Groups", "Admins") }, 403},
 		{"member in any position", func(h http.Header) { h.Set("X-Auth-Groups", "zeta,admins") }, 200},
 		{"bad display name is ignored", func(h http.Header) { h.Set("X-Auth-Name", "%zz") }, 200},
-		{"missing client certificate", func(h http.Header) { h.Del("X-Forwarded-Tls-Client-Cert") }, 403},
+		{"client certificate header is ignored", func(h http.Header) {
+			h.Set("X-Forwarded-Tls-Client-Cert", base64.StdEncoding.EncodeToString([]byte("any certificate")))
+		}, 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := proxiedRequest("GET", "/")
@@ -254,45 +250,19 @@ func TestDisplayName(t *testing.T) {
 	}
 }
 
-func TestClientCertificateBoundary(t *testing.T) {
-	s := testServer(t, testConfig())
-	for _, tc := range []struct {
-		name   string
-		values []string
-		status int
-	}{
-		{"exact leaf", []string{testClientCertificateHeader}, 200},
-		{"exact leaf with chain", []string{testClientCertificateHeader + "," + base64.StdEncoding.EncodeToString([]byte("issuer"))}, 200},
-		{"missing", nil, 403},
-		{"different leaf", []string{base64.StdEncoding.EncodeToString([]byte("different certificate"))}, 403},
-		{"malformed", []string{"not base64"}, 403},
-		{"duplicate headers", []string{testClientCertificateHeader, testClientCertificateHeader}, 403},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := proxiedRequest("GET", "/")
-			r.Header["X-Forwarded-Tls-Client-Cert"] = tc.values
-			if w := serve(s, r); w.Code != tc.status {
-				t.Fatalf("status=%d body=%s", w.Code, w.Body)
-			}
-		})
-	}
-}
-
 func TestInvalidConfigurationFailsClosed(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
-		"no trusted proxy":      func(c *Config) { c.TrustedProxyIPs = nil },
-		"no issuer":             func(c *Config) { c.Issuer = "" },
-		"HTTP issuer":           func(c *Config) { c.Issuer = "http://id.example.test" },
-		"relative issuer":       func(c *Config) { c.Issuer = "id.example.test" },
-		"invalid group":         func(c *Config) { c.AllowedGroups = []string{"admins", "bad group"} },
-		"empty group":           func(c *Config) { c.AllowedGroups = []string{""} },
-		"long group":            func(c *Config) { c.AllowedGroups = []string{strings.Repeat("a", 65)} },
-		"no client certificate": func(c *Config) { c.AllowedClientCertificateSHA256 = nil },
-		"invalid fingerprint":   func(c *Config) { c.AllowedClientCertificateSHA256 = []string{"invalid"} },
-		"HTTP origin":           func(c *Config) { c.PublicOrigin = "http://terminal.example.test" },
-		"origin path":           func(c *Config) { c.PublicOrigin = "https://terminal.example.test/path" },
-		"proxy CIDR":            func(c *Config) { c.TrustedProxyIPs = []string{"192.0.2.0/24"} },
-		"short proxy token":     func(c *Config) { c.ProxyTokenFile = "secret" },
+		"no trusted proxy":  func(c *Config) { c.TrustedProxyIPs = nil },
+		"no issuer":         func(c *Config) { c.Issuer = "" },
+		"HTTP issuer":       func(c *Config) { c.Issuer = "http://id.example.test" },
+		"relative issuer":   func(c *Config) { c.Issuer = "id.example.test" },
+		"invalid group":     func(c *Config) { c.AllowedGroups = []string{"admins", "bad group"} },
+		"empty group":       func(c *Config) { c.AllowedGroups = []string{""} },
+		"long group":        func(c *Config) { c.AllowedGroups = []string{strings.Repeat("a", 65)} },
+		"HTTP origin":       func(c *Config) { c.PublicOrigin = "http://terminal.example.test" },
+		"origin path":       func(c *Config) { c.PublicOrigin = "https://terminal.example.test/path" },
+		"proxy CIDR":        func(c *Config) { c.TrustedProxyIPs = []string{"192.0.2.0/24"} },
+		"short proxy token": func(c *Config) { c.ProxyTokenFile = "secret" },
 	} {
 		c := testConfig()
 		mutate(&c)
@@ -354,7 +324,6 @@ func TestSessionEndpointRequiresAuthorization(t *testing.T) {
 		"untrusted peer":     func(r *http.Request) { r.RemoteAddr = "192.0.2.3:1" },
 		"no identity":        func(r *http.Request) { r.Header.Del("X-Auth-Subject") },
 		"non-member":         func(r *http.Request) { r.Header.Set("X-Auth-Groups", "family") },
-		"no certificate":     func(r *http.Request) { r.Header.Del("X-Forwarded-Tls-Client-Cert") },
 		"cross-site fetch":   func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "cross-site") },
 		"same-site fetch":    func(r *http.Request) { r.Header.Set("Sec-Fetch-Site", "same-site") },
 		"duplicate metadata": func(r *http.Request) { r.Header["Sec-Fetch-Site"] = []string{"same-origin", "cross-site"} },
@@ -458,10 +427,8 @@ public_origin: https://term-relay.example.test
 trusted_proxy_ips: [192.0.2.2]
 issuer: https://id.example.test
 allowed_groups: [admins]
-allowed_client_certificate_sha256:
-  - "DB:BC:00"
 `))
-	if err != nil || cfg.Listen != "192.0.2.1:8321" || cfg.Issuer != "https://id.example.test" || len(cfg.AllowedGroups) != 1 || cfg.AllowedGroups[0] != "admins" || cfg.AllowedClientCertificateSHA256[0] != "DB:BC:00" {
+	if err != nil || cfg.Listen != "192.0.2.1:8321" || cfg.Issuer != "https://id.example.test" || len(cfg.AllowedGroups) != 1 || cfg.AllowedGroups[0] != "admins" {
 		t.Fatalf("cfg=%+v err=%v", cfg, err)
 	}
 	for name, tc := range map[string]struct{ file, content, want string }{
@@ -469,6 +436,7 @@ allowed_client_certificate_sha256:
 		"TOML upper path":   {"config.TOML", "listen: x\n", "TOML configuration is no longer supported"},
 		"TOML content":      {"toml.yaml", "listen = \"192.0.2.1:8321\"\n", "invalid YAML"},
 		"retired key":       {"retired.yaml", "allowed_users: [human:x]\n", "allowed_users"},
+		"retired pin":       {"pin.yaml", "allowed_client_certificate_sha256: [\"DB:BC\"]\n", "allowed_client_certificate_sha256"},
 		"unknown key":       {"unknown.yaml", "issuers: https://id.example.test\n", "issuers"},
 		"empty":             {"empty.yaml", "", "empty"},
 		"several documents": {"multi.yaml", "listen: a\n---\nlisten: b\n", "single YAML document"},

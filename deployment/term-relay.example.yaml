@@ -1,4 +1,4 @@
-# Replace the hostname, issuer and certificate before starting the service.
+# Replace the hostname and issuer before starting the service.
 listen: 0.0.0.0:8321
 public_origin: https://term-relay.example.test
 
@@ -11,12 +11,6 @@ issuer: https://id.example.test
 # Exact, case-sensitive identity provider group names admitted to the terminals. An
 # empty or missing list admits nobody.
 allowed_groups: [admins]
-
-# Exact SHA-256 fingerprint of the permitted browser client certificate. The
-# trusted TLS proxy must require a CA-verified client certificate and overwrite
-# X-Forwarded-Tls-Client-Cert with its base64-encoded DER certificate chain.
-allowed_client_certificate_sha256:
-  - "00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF"
 
 # Default session socket follows XDG_RUNTIME_DIR. Set this only when needed:
 # session_socket: /run/user/1000/term-relay/sessiond.sock

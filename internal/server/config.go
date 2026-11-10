@@ -22,9 +22,6 @@ type Config struct {
 	// Exact, case-sensitive identity provider group names. A human in any listed group
 	// is admitted; an empty or missing list admits nobody.
 	AllowedGroups []string `yaml:"allowed_groups"`
-	// Exact SHA-256 fingerprints of client-certificate DER passed by the
-	// trusted TLS proxy in X-Forwarded-Tls-Client-Cert.
-	AllowedClientCertificateSHA256 []string `yaml:"allowed_client_certificate_sha256"`
 	// Optional defense in depth: Traefik overwrites X-Term-Relay-Proxy-Token.
 	ProxyTokenFile string `yaml:"proxy_token_file"`
 	DevNoAuth      bool   `yaml:"dev_no_auth"`

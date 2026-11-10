@@ -6,8 +6,6 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,17 +18,17 @@ import (
 	"strings"
 	"time"
 
-	"github.com/coder/websocket"
 	"term-relay/internal/sessiond"
+
+	"github.com/coder/websocket"
 )
 
 type Server struct {
-	cfg         Config
-	origin      *url.URL
-	peers       map[netip.Addr]bool
-	groups      map[string]bool
-	clientCerts map[[sha256.Size]byte]bool
-	proxyToken  []byte
+	cfg        Config
+	origin     *url.URL
+	peers      map[netip.Addr]bool
+	groups     map[string]bool
+	proxyToken []byte
 	// Per-process CSRF signing key. It is never logged or persisted, so a
 	// restart invalidates outstanding tokens and the UI fetches new ones.
 	csrfKey []byte
@@ -57,8 +55,8 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && (ip.IsLoopback() || cfg.DevNoAuth)) {
 		return nil, errors.New("public_origin must use HTTPS")
 	}
-	if !cfg.DevNoAuth && (len(cfg.TrustedProxyIPs) == 0 || cfg.Issuer == "" || len(cfg.AllowedClientCertificateSHA256) == 0) || cfg.SessionSocket == "" {
-		return nil, errors.New("trusted_proxy_ips, issuer, allowed_client_certificate_sha256 and session_socket are required")
+	if !cfg.DevNoAuth && (len(cfg.TrustedProxyIPs) == 0 || cfg.Issuer == "") || cfg.SessionSocket == "" {
+		return nil, errors.New("trusted_proxy_ips, issuer and session_socket are required")
 	}
 	if cfg.Issuer != "" {
 		v, err := url.Parse(cfg.Issuer)
@@ -73,7 +71,7 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("generate CSRF key: %w", err)
 	}
-	s := &Server{cfg: cfg, origin: u, peers: map[netip.Addr]bool{}, groups: map[string]bool{}, clientCerts: map[[sha256.Size]byte]bool{}, proxyToken: proxyToken, csrfKey: key, now: time.Now, files: http.FileServer(http.FS(assets))}
+	s := &Server{cfg: cfg, origin: u, peers: map[netip.Addr]bool{}, groups: map[string]bool{}, proxyToken: proxyToken, csrfKey: key, now: time.Now, files: http.FileServer(http.FS(assets))}
 	for _, v := range cfg.TrustedProxyIPs {
 		addr, err := netip.ParseAddr(v)
 		if err != nil || addr.IsUnspecified() {
@@ -89,15 +87,6 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 	}
 	if !cfg.DevNoAuth && len(s.groups) == 0 {
 		log.Printf("web: allowed_groups is empty; every human will be denied")
-	}
-	for _, v := range cfg.AllowedClientCertificateSHA256 {
-		decoded, err := hex.DecodeString(strings.ReplaceAll(v, ":", ""))
-		if err != nil || len(decoded) != sha256.Size {
-			return nil, fmt.Errorf("invalid client certificate SHA-256 fingerprint %q", v)
-		}
-		var fingerprint [sha256.Size]byte
-		copy(fingerprint[:], decoded)
-		s.clientCerts[fingerprint] = true
 	}
 	s.dial = func(ctx context.Context) (net.Conn, error) {
 		return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", cfg.SessionSocket)
@@ -165,9 +154,9 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorize applies the proxy and identity boundary in order: trusted socket
-// peer, optional proxy token, exact Host, the gateway human identity, allowed
-// group, then the pinned client certificate. Identity and group-header
-// failures are 401; a well-formed non-member and a wrong certificate are 403.
+// peer, optional proxy token, exact Host, the gateway human identity, then
+// allowed group. Identity and group-header failures are 401; a well-formed
+// non-member is 403. Client certificates are Traefik's concern alone.
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request) (human, bool) {
 	if s.cfg.DevNoAuth {
 		if r.Host == "" {
@@ -216,12 +205,6 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) (human, bool)
 		writeError(w, http.StatusForbidden, "group_not_allowed")
 		return human{}, false
 	}
-	certificates := r.Header.Values("X-Forwarded-Tls-Client-Cert")
-	if len(certificates) != 1 || !s.allowedClientCertificate(certificates[0]) {
-		log.Printf("web: refused %s: client certificate not allowed", id.principal())
-		writeError(w, http.StatusForbidden, "client_certificate_not_allowed")
-		return human{}, false
-	}
 	return id, true
 }
 
@@ -230,15 +213,6 @@ func (s *Server) principal(id human) string {
 		return "dev-no-auth"
 	}
 	return id.principal()
-}
-
-func (s *Server) allowedClientCertificate(value string) bool {
-	leaf, _, _ := strings.Cut(value, ",")
-	der, err := base64.StdEncoding.Strict().DecodeString(leaf)
-	if err != nil || len(der) == 0 {
-		return false
-	}
-	return s.clientCerts[sha256.Sum256(der)]
 }
 
 func (s *Server) allowedOrigin(origin string) bool {
