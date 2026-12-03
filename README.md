@@ -95,10 +95,11 @@ build a checkout instead of using `go install ...@version`.
 See [deployment/README.md](deployment/README.md). Traefik requires a browser
 client certificate verified by your client CA, and the gateway's
 `forward-auth@file` middleware requires an OIDC login. Term Relay only
-accepts requests from explicitly configured proxy IPs for the configured Host.
-It requires the gateway's verified human identity from the configured
-`issuer` and membership in one of `allowed_groups`. It does not pin or read
-client certificates.
+accepts requests whose socket peer is one of the explicitly configured proxy
+IPs. It does not check the request Host: Traefik has already routed on it, so
+an alias or internal name gets the same answer. It requires the gateway's
+verified human identity from the configured `issuer` and membership in one of
+`allowed_groups`. It does not pin or read client certificates.
 
 Configuration is YAML. TOML is no longer read: `serve` refuses a `.toml` path,
 and unknown keys such as the retired `allowed_users` and

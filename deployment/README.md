@@ -87,15 +87,15 @@ Term Relay checks every request in this order:
 1. The direct TCP peer, from `RemoteAddr`, is an exact `trusted_proxy_ips`
    entry. It never obtains that from `X-Forwarded-For`, `X-Real-IP` or other
    proxy headers. With `proxy_token_file`, `X-Term-Relay-Proxy-Token` must also
-   match.
-2. The Host is exactly the `public_origin` host.
-3. Exactly one each of `X-Auth-Kind: human`, `X-Auth-Issuer` equal to `issuer`,
+   match. A zoned peer is refused; an IPv4-mapped peer is compared as IPv4.
+   The request Host is not checked: Traefik has already routed on it.
+2. Exactly one each of `X-Auth-Kind: human`, `X-Auth-Issuer` equal to `issuer`,
    a nonempty `X-Auth-Subject` and a nonempty `X-Auth-Session`.
-4. Exactly one well-formed `X-Auth-Groups` (comma-separated, no spaces, each
+3. Exactly one well-formed `X-Auth-Groups` (comma-separated, no spaces, each
    name matching `^[A-Za-z0-9._:-]{1,64}$`, no repeats, at most 32) that
    contains a group from `allowed_groups`, matched exactly and case-sensitively.
 
-Failures of steps 1 to 4, including a missing or malformed group header, get
+Failures of steps 1 to 3, including a missing or malformed group header, get
 401. A well-formed group list without an allowed group gets 403
 (`group_not_allowed`).
 `X-Forwarded-User` and `X-Auth-Email` are ignored for authorization. Logs name

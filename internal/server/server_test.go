@@ -5,14 +5,19 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/fstest"
+
+	"go.yaml.in/yaml/v3"
 	"time"
 
 	"term-relay/internal/sessiond"
@@ -117,7 +122,14 @@ func TestProxyBoundary(t *testing.T) {
 		{"loopback has no exemption", "127.0.0.1:1234", "terminal.example.test", "admins", "GET", "/", "", 401},
 		{"unrelated container", "192.0.2.3:1234", "terminal.example.test", "admins", "GET", "/", "", 401},
 		{"non-member", "192.0.2.2:1234", "terminal.example.test", "family", "GET", "/", "", 403},
-		{"wrong host", "192.0.2.2:1234", "attacker.example.test", "admins", "GET", "/", "", 401},
+		// Traefik already routed on Host; the peer is the boundary.
+		{"alias host from the proxy", "192.0.2.2:1234", "term-relay.internal", "admins", "GET", "/", "", 200},
+		{"host with a port from the proxy", "192.0.2.2:1234", "terminal.example.test:8443", "admins", "GET", "/", "", 200},
+		{"host case from the proxy", "192.0.2.2:1234", "TERMINAL.example.test", "admins", "GET", "/", "", 200},
+		{"container address host from the proxy", "192.0.2.2:1234", "192.0.2.7:8080", "admins", "GET", "/api/session", "", 200},
+		{"mapped proxy peer", "[::ffff:192.0.2.2]:1234", "terminal.example.test", "admins", "GET", "/", "", 200},
+		{"zoned mapped peer", "[::ffff:192.0.2.2%eth0]:1234", "terminal.example.test", "admins", "GET", "/", "", 401},
+		{"public host from another peer", "203.0.113.7:1234", "terminal.example.test", "admins", "GET", "/", "", 401},
 		{"no HTTP mutations", "192.0.2.2:1234", "terminal.example.test", "admins", "POST", "/api/update/apply", "", 405},
 		{"no AI API", "192.0.2.2:1234", "terminal.example.test", "admins", "GET", "/api/ai/status", "", 404},
 		{"cross origin websocket", "192.0.2.2:1234", "terminal.example.test", "admins", "GET", "/ws", "https://evil.example.test", 403},
@@ -262,6 +274,7 @@ func TestInvalidConfigurationFailsClosed(t *testing.T) {
 		"HTTP origin":       func(c *Config) { c.PublicOrigin = "http://terminal.example.test" },
 		"origin path":       func(c *Config) { c.PublicOrigin = "https://terminal.example.test/path" },
 		"proxy CIDR":        func(c *Config) { c.TrustedProxyIPs = []string{"192.0.2.0/24"} },
+		"zoned proxy":       func(c *Config) { c.TrustedProxyIPs = []string{"fe80::1%eth0"} },
 		"short proxy token": func(c *Config) { c.ProxyTokenFile = "secret" },
 	} {
 		c := testConfig()
@@ -443,6 +456,162 @@ allowed_groups: [admins]
 	} {
 		if _, err := LoadConfig(write(tc.file, tc.content)); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Fatalf("%s: err=%v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+// The strict decoder alone decides what loads: every file it accepts loads
+// to exactly what it decodes, whatever YAML features the file uses, and the
+// diagnostics run only on a refusal.
+func TestLoadConfigAcceptsWhatTheStrictDecoderAccepts(t *testing.T) {
+	const head = "public_origin: https://term-relay.example.test\nissuer: https://id.example.test\n"
+	for name, doc := range map[string]string{
+		"merge key":     "<<: {listen: 127.0.0.1:8080}\n" + head,
+		"null list":     head + "trusted_proxy_ips: ~\n",
+		"null value":    head + "listen:\n",
+		"number value":  head + "listen: 8080\n",
+		"block scalar":  head + "session_socket: |-\n  /run/term-relay.sock\n",
+		"tagged string": head + "listen: !!str 127.0.0.1:8080\n",
+		"quoted entry":  head + "trusted_proxy_ips: [\"192.0.2.2\", '192.0.2.3']\n",
+		"block list":    head + "allowed_groups:\n  - admins\n  - &o ops\ndev_origins: [*o]\n",
+		"flow document": "{public_origin: https://term-relay.example.test, issuer: https://id.example.test}\n",
+	} {
+		var want Config
+		strict := yaml.NewDecoder(strings.NewReader(doc))
+		strict.KnownFields(true)
+		wantErr := strict.Decode(&want)
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := LoadConfig(path)
+		if (err == nil) != (wantErr == nil) {
+			t.Errorf("%s: LoadConfig err=%v, strict decoder err=%v", name, err, wantErr)
+			continue
+		}
+		if err == nil && !reflect.DeepEqual(got, want) {
+			t.Errorf("%s: LoadConfig %+v != strict decoder %+v", name, got, want)
+		}
+	}
+}
+
+// YAML anchors and aliases keep working: a deployed file that anchors its
+// proxy list and refers to it loads exactly like the expanded file.
+func TestLoadConfigAliasesMatchTheirExpansion(t *testing.T) {
+	dir := t.TempDir()
+	load := func(name, content string) Config {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig(path)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		return cfg
+	}
+	const head = "public_origin: https://term-relay.example.test\nissuer: https://id.example.test\n"
+	expanded := load("expanded.yaml", head+"trusted_proxy_ips: [192.0.2.2, 192.0.2.3]\nallowed_groups: [admins]\ndev_origins: [admins]\n")
+	anchored := load("anchored.yaml", head+"trusted_proxy_ips: &proxies [192.0.2.2, 192.0.2.3]\nallowed_groups: &groups [admins]\ndev_origins: *groups\n")
+	if !reflect.DeepEqual(expanded, anchored) {
+		t.Fatalf("anchored %+v != expanded %+v", anchored, expanded)
+	}
+	entries := load("entries.yaml", head+"allowed_groups: [&g admins]\ntrusted_proxy_ips: [&p 192.0.2.2, 192.0.2.3]\ndev_origins: [*g]\nlisten: *p\n")
+	if !reflect.DeepEqual(entries.TrustedProxyIPs, expanded.TrustedProxyIPs) || !reflect.DeepEqual(entries.DevOrigins, []string{"admins"}) || entries.Listen != "192.0.2.2" {
+		t.Fatalf("aliased entries = %+v", entries)
+	}
+}
+
+// A merge that names one mapping through many aliases is refused with an
+// error in bounded work: the diagnosis stops at its budget with a generic
+// message instead of expanding every alias.
+func TestLoadConfigMergeDiagnosisIsBounded(t *testing.T) {
+	var doc strings.Builder
+	doc.WriteString("defaults: &d {")
+	for i := 0; i < 200; i++ {
+		if i > 0 {
+			doc.WriteString(", ")
+		}
+		fmt.Fprintf(&doc, "k%d: v", i)
+	}
+	doc.WriteString("}\n<<: [")
+	for i := 0; i < 5000; i++ {
+		if i > 0 {
+			doc.WriteString(", ")
+		}
+		doc.WriteString("*d")
+	}
+	doc.WriteString("]\ndev_no_auth: zz-marker-zz\n")
+	path := filepath.Join(t.TempDir(), "merges.yaml")
+	if err := os.WriteFile(path, []byte(doc.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	_, err := LoadConfig(path)
+	if err == nil {
+		t.Fatal("config with many merges loaded")
+	}
+	if strings.Contains(err.Error(), "zz-marker-zz") {
+		t.Fatalf("error repeats the value: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("diagnosis took %s", elapsed)
+	}
+	var root yaml.Node
+	if err := yaml.Unmarshal([]byte("defaults: &d {listen: 127.0.0.1:8080}\n"), &root); err != nil {
+		t.Fatal(err)
+	}
+	// Direct: one mapping merged through more aliases than the budget allows.
+	merged := &yaml.Node{Kind: yaml.SequenceNode}
+	source := root.Content[0].Content[1]
+	for i := 0; i < diagnoseBudget; i++ {
+		merged.Content = append(merged.Content, &yaml.Node{Kind: yaml.AliasNode, Alias: source})
+	}
+	mapping := &yaml.Node{Kind: yaml.MappingNode, Content: []*yaml.Node{
+		{Kind: yaml.ScalarNode, Tag: "!!merge", Value: "<<"}, merged,
+	}}
+	if err := checkShape(&yaml.Node{Kind: yaml.DocumentNode, Content: []*yaml.Node{mapping}}); !errors.Is(err, errDiagnoseLimit) {
+		t.Fatalf("checkShape over budget = %v; want errDiagnoseLimit", err)
+	}
+}
+
+// A setting of the wrong shape is refused at startup by name and line, and
+// the error never repeats the supplied text (it may be a secret pasted into
+// the wrong key, or attacker-influenced).
+func TestLoadConfigNeverRepeatsSuppliedText(t *testing.T) {
+	const marker = "MARKER-9q"
+	for name, tc := range map[string]struct{ content, want string }{
+		"scalar instead of list":                     {"trusted_proxy_ips: " + marker + "\n", "line 1: trusted_proxy_ips must be a list"},
+		"scalar groups":                              {"allowed_groups: " + marker + "\n", "line 1: allowed_groups must be a list"},
+		"scalar dev origins":                         {"dev_origins: " + marker + "\n", "line 1: dev_origins must be a list"},
+		"mapping instead of list":                    {"allowed_groups: {" + marker + ": 1}\n", "allowed_groups must be a list"},
+		"list instead of scalar":                     {"issuer: [" + marker + "]\n", "issuer must be a single value"},
+		"nested list entry":                          {"trusted_proxy_ips: [[" + marker + "]]\n", "each trusted_proxy_ips entry must be a single value"},
+		"non-boolean":                                {"dev_no_auth: " + marker + "\n", "line 1: dev_no_auth has a value of the wrong type"},
+		"explicit list overrides merged default":     {"<<: {allowed_groups: [admins]}\nallowed_groups: {a: b}\n", "line 2: allowed_groups must be a list"},
+		"explicit list overrides bad merged default": {"<<: {allowed_groups: " + marker + "}\nallowed_groups: [admins]\ndev_no_auth: " + marker + "\n", "line 3: dev_no_auth has a value of the wrong type"},
+		"merge, bad boolean":                         {"<<: {listen: 127.0.0.1:8080}\ndev_no_auth: " + marker + "\n", "line 2: dev_no_auth has a value of the wrong type"},
+		"aliased merge, bad bool":                    {"base: &b {listen: 127.0.0.1:8080}\n", "unknown setting base"},
+		"merged bad boolean":                         {"<<: {dev_no_auth: " + marker + "}\n", "line 1: dev_no_auth has a value of the wrong type"},
+		"null list, bad boolean":                     {"trusted_proxy_ips: ~\ndev_origins:\ndev_no_auth: " + marker + "\n", "line 3: dev_no_auth has a value of the wrong type"},
+		"unknown odd key":                            {marker + ": 1\n", "line 1: unknown setting"},
+		"unterminated quote":                         {"listen: '" + marker + "\n", "not well-formed YAML"},
+		"unterminated flow":                          {"listen: [" + marker + "\n", "not well-formed YAML"},
+		"list document":                              {"- " + marker + "\n", "must be a mapping of settings"},
+		"alias of the wrong kind":                    {"issuer: &a " + marker + "\ntrusted_proxy_ips: *a\n", "line 2: trusted_proxy_ips must be a list"},
+		"repeated key":                               {"listen: a\nlisten: " + marker + "\n", "line 2: listen is set twice"},
+	} {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := LoadConfig(path)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err=%v, want %q", name, err, tc.want)
+		}
+		if strings.Contains(err.Error(), marker) {
+			t.Fatalf("%s: startup error repeats the supplied text: %v", name, err)
 		}
 	}
 }

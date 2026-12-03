@@ -41,7 +41,7 @@ func singleHeader(h http.Header, name string) (string, bool) {
 }
 
 // verifiedHuman checks the managed identity headers. The caller must already
-// have checked the socket peer and Host; from any other peer they mean nothing.
+// have checked the socket peer; from any other peer they mean nothing.
 func (s *Server) verifiedHuman(h http.Header) (human, bool) {
 	kind, ok := singleHeader(h, "X-Auth-Kind")
 	if !ok || kind != "human" {

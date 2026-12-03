@@ -46,7 +46,7 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 		for _, origin := range cfg.DevOrigins {
 			v, err := url.Parse(origin)
 			if err != nil || v == nil || v.Host == "" || v.User != nil || v.Path != "" || v.RawQuery != "" || v.Fragment != "" || v.Opaque != "" || v.ForceQuery || (v.Scheme != "http" && v.Scheme != "https") || strings.ContainsAny(origin, "*?[]\\ \t\r\n") {
-				return nil, fmt.Errorf("invalid exact dev_origin %q", origin)
+				return nil, errors.New("invalid exact dev_origin entry: must be an origin without credentials, path, query or fragment")
 			}
 		}
 	}
@@ -61,7 +61,7 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 	if cfg.Issuer != "" {
 		v, err := url.Parse(cfg.Issuer)
 		if err != nil || v.Scheme != "https" || v.Host == "" || v.User != nil || v.RawQuery != "" || v.Fragment != "" || strings.ContainsAny(cfg.Issuer, " \t\r\n,") {
-			return nil, fmt.Errorf("issuer must be the exact HTTPS issuer URL, got %q", cfg.Issuer)
+			return nil, errors.New("issuer must be the exact HTTPS issuer URL")
 		}
 	}
 	if cfg.ProxyTokenFile != "" && len(proxyToken) < 32 {
@@ -72,16 +72,20 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 		return nil, fmt.Errorf("generate CSRF key: %w", err)
 	}
 	s := &Server{cfg: cfg, origin: u, peers: map[netip.Addr]bool{}, groups: map[string]bool{}, proxyToken: proxyToken, csrfKey: key, now: time.Now, files: http.FileServer(http.FS(assets))}
-	for _, v := range cfg.TrustedProxyIPs {
+	for i, v := range cfg.TrustedProxyIPs {
 		addr, err := netip.ParseAddr(v)
-		if err != nil || addr.IsUnspecified() {
-			return nil, fmt.Errorf("invalid exact trusted proxy IP %q", v)
+		// A zone is a peer-host interface name. It can never match a socket peer
+		// seen through a proxy, so refuse it at startup instead of configuring a
+		// peer that is silently unreachable. Errors name only the index: a
+		// malformed value is attacker-influenced text and must never be echoed.
+		if err != nil || addr.Zone() != "" || addr.IsUnspecified() {
+			return nil, fmt.Errorf("trusted_proxy_ips[%d] is not an exact zoneless IP address", i)
 		}
 		s.peers[addr.Unmap()] = true
 	}
-	for _, v := range cfg.AllowedGroups {
+	for i, v := range cfg.AllowedGroups {
 		if !groupName.MatchString(v) {
-			return nil, fmt.Errorf("invalid allowed_groups entry %q: group names match %s", v, groupName)
+			return nil, fmt.Errorf("invalid allowed_groups[%d]: group names match %s", i, groupName)
 		}
 		s.groups[v] = true
 	}
@@ -154,9 +158,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorize applies the proxy and identity boundary in order: trusted socket
-// peer, optional proxy token, exact Host, the gateway human identity, then
-// allowed group. Identity and group-header failures are 401; a well-formed
-// non-member is 403. Client certificates are Traefik's concern alone.
+// peer, optional proxy token, the gateway human identity, then allowed group.
+// The exact socket peer is the whole network trust boundary. A service reached
+// only through Traefik must never reject a request by Host: Traefik owns routing
+// and Host is attacker-controllable browser data, not a secret, so an exact
+// Host compare only breaks internal names, ports and casing. Identity and
+// group-header failures are 401; a well-formed non-member is 403. Client
+// certificates are Traefik's concern alone.
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request) (human, bool) {
 	if s.cfg.DevNoAuth {
 		if r.Host == "" {
@@ -166,7 +174,19 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) (human, bool)
 		return human{}, true
 	}
 	peer, err := netip.ParseAddrPort(r.RemoteAddr)
-	if err != nil || !s.peers[peer.Addr().Unmap()] {
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "authentication_required")
+		return human{}, false
+	}
+	// A zone identifies a network interface on the peer's own kernel, so it is
+	// meaningless across a proxy hop. Configured peers are zoneless (New rejects
+	// zones at startup), so a zoned socket peer can never match one. Refuse it
+	// before Unmap rather than relying on a map miss.
+	if peer.Addr().Zone() != "" {
+		writeError(w, http.StatusUnauthorized, "authentication_required")
+		return human{}, false
+	}
+	if !s.peers[peer.Addr().Unmap()] {
 		writeError(w, http.StatusUnauthorized, "authentication_required")
 		return human{}, false
 	}
@@ -177,10 +197,6 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) (human, bool)
 			writeError(w, http.StatusUnauthorized, "authentication_required")
 			return human{}, false
 		}
-	}
-	if r.Host != s.origin.Host {
-		writeError(w, http.StatusUnauthorized, "authentication_required")
-		return human{}, false
 	}
 	id, ok := s.verifiedHuman(r.Header)
 	if !ok {
