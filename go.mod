@@ -2,7 +2,7 @@ module term-relay
 
 go 1.25.0
 
-toolchain go1.26.12
+toolchain go1.27.5
 
 require (
 	github.com/charmbracelet/x/ansi v0.11.7
