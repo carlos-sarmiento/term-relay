@@ -1,6 +1,6 @@
 module term-relay
 
-go 1.24.2
+go 1.25.0
 
 toolchain go1.26.12
 
@@ -10,7 +10,7 @@ require (
 	github.com/coder/websocket v1.8.14
 	github.com/creack/pty v1.1.24
 	go.yaml.in/yaml/v3 v3.0.4
-	golang.org/x/sys v0.41.0
+	golang.org/x/sys v0.44.0
 )
 
 // Temporary replacement for charmbracelet/x#954. Remove this when the

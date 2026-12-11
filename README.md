@@ -29,7 +29,7 @@ outbound network calls. Commands you run in terminals retain normal host access.
 
 ## Build and check
 
-Requires Linux, Go 1.24.4 or newer, Node 22.12+ (Node 24 recommended), and npm.
+Requires Linux, Go 1.25.0 or newer, Node 22.12+ (Node 24 recommended), and npm.
 No PAM development headers are needed. `npm ci` disables lifecycle scripts.
 
 ```sh
