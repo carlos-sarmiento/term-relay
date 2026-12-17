@@ -6,7 +6,10 @@
   <meta name="color-scheme" content="light dark">
   <title>Term Relay</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <link rel="manifest" href="/manifest.webmanifest">
+  <!-- Browsers fetch manifests without credentials by default. Without the
+       client certificate and the gateway cookie the request is refused, so
+       Chrome never sees the manifest and does not offer to install the app. -->
+  <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
 </head>
 <body>
   <nav class="terminal-bar" aria-label="Terminal controls">
