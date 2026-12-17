@@ -1,0 +1,24 @@
+# Term Relay behind a generic forward-auth proxy (Traefik, Caddy or nginx
+# forward auth in front of Authelia, authentik or oauth2-proxy). Replace the
+# hostname before starting the service.
+listen: 0.0.0.0:8321
+public_origin: https://term-relay.example.test
+
+# Exact TCP peer addresses, never X-Forwarded-For. Only requests from these
+# peers are trusted, so the proxy must be the only way to reach this port and
+# must overwrite the identity headers below on every request.
+trusted_proxy_ips: [192.0.2.2]
+
+auth_mode: headers
+# Header names your proxy sets after a successful login. These are
+# Authelia's; deployment/README.md lists authentik's and oauth2-proxy's.
+# The proxy must strip these headers from client requests.
+user_header: Remote-User
+groups_header: Remote-Groups
+# groups_separator: ","   # authentik uses "|"
+# Optional, used only for audit logs.
+name_header: Remote-Name
+
+# Exact, case-sensitive group names admitted to the terminals. An empty or
+# missing list admits nobody.
+allowed_groups: [admins]

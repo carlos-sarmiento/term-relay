@@ -1,0 +1,12 @@
+# Secret scanning for this repository: gitleaks default rules plus the
+# reviewed synthetic fixture below. It holds the RFC 6455 sample
+# Sec-WebSocket-Key (base64 of "0123456789abcdef"), which guards nothing; the
+# validation script needs the exact bytes, so it stays in the tree.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Reviewed synthetic test fixtures"
+paths = [
+  '''^docker/validate-debug\.mjs$''',
+]

@@ -24,7 +24,8 @@ const maxGroups = 32
 // connection attempt, so this only bounds replay of a leaked token.
 const csrfTTL = time.Hour
 
-// human is the gateway identity of one verified request.
+// human is the verified identity of one request. session is empty in
+// headers mode.
 type human struct {
 	subject, session, name string
 }
@@ -40,9 +41,48 @@ func singleHeader(h http.Header, name string) (string, bool) {
 	return values[0], true
 }
 
-// verifiedHuman checks the managed identity headers. The caller must already
-// have checked the socket peer; from any other peer they mean nothing.
+// Authentication modes: which identity header contract the proxy speaks.
+const (
+	authGateway = "gateway"
+	authHeaders = "headers"
+)
+
+// Limits for headers mode, where the proxy's values have no fixed grammar.
+const (
+	maxHeaderValue   = 256
+	maxHeaderGroups  = 256
+	maxGroupsHeader  = 8192
+	defaultSeparator = ","
+)
+
+// headerName is the RFC 9110 token grammar for a configured header name.
+var headerName = regexp.MustCompile("^[!#$%&'*+.^_`|~0-9A-Za-z-]{1,64}$")
+
+// plainValue reports a value that is valid UTF-8, has no control characters
+// and fits maxHeaderValue bytes.
+func plainValue(v string) bool {
+	return v != "" && len(v) <= maxHeaderValue && utf8.ValidString(v) && !strings.ContainsFunc(v, unicode.IsControl)
+}
+
+// verifiedHuman checks the identity headers of the configured mode. The caller
+// must already have checked the socket peer; from any other peer they mean
+// nothing.
 func (s *Server) verifiedHuman(h http.Header) (human, bool) {
+	if s.cfg.AuthMode == authHeaders {
+		subject, ok := singleHeader(h, s.cfg.UserHeader)
+		if !ok || !plainValue(subject) {
+			return human{}, false
+		}
+		name := ""
+		if s.cfg.NameHeader != "" {
+			if v, ok := singleHeader(h, s.cfg.NameHeader); ok && plainValue(v) {
+				name = v
+			}
+		}
+		// These proxies assert no login session, so CSRF tokens are bound to
+		// the user alone and stay valid for csrfTTL across their re-logins.
+		return human{subject: subject, name: name}, true
+	}
 	kind, ok := singleHeader(h, "X-Auth-Kind")
 	if !ok || kind != "human" {
 		return human{}, false
@@ -60,6 +100,40 @@ func (s *Server) verifiedHuman(h http.Header) (human, bool) {
 		return human{}, false
 	}
 	return human{subject: subject, session: session, name: displayName(h)}, true
+}
+
+// groupsOf returns the request's groups in the configured mode; ok=false
+// means the header breaks the contract, which is an authentication failure.
+func (s *Server) groupsOf(h http.Header) ([]string, bool) {
+	if s.cfg.AuthMode == authHeaders {
+		return parseHeaderGroups(h.Values(s.cfg.GroupsHeader), s.cfg.GroupsSeparator)
+	}
+	return parseGroups(h)
+}
+
+// parseHeaderGroups splits a headers-mode groups header. A missing or empty
+// header is an empty list (such proxies omit it for users without groups);
+// entries are trimmed and empty entries skipped, since proxies differ in
+// spacing. A repeated header or an unbounded list breaks the contract.
+func parseHeaderGroups(values []string, sep string) ([]string, bool) {
+	if len(values) == 0 {
+		return nil, true
+	}
+	if len(values) != 1 || len(values[0]) > maxGroupsHeader || !utf8.ValidString(values[0]) {
+		return nil, false
+	}
+	var groups []string
+	for _, g := range strings.Split(values[0], sep) {
+		g = strings.TrimSpace(g)
+		if g == "" {
+			continue
+		}
+		if !plainValue(g) || len(groups) == maxHeaderGroups {
+			return nil, false
+		}
+		groups = append(groups, g)
+	}
+	return groups, true
 }
 
 // parseGroups returns ok=false when X-Auth-Groups breaks the gateway contract.
@@ -137,14 +211,14 @@ func csrfFromProtocols(h http.Header) (string, bool) {
 	return token, tokens == 1 && versions == 1
 }
 
-// csrfMAC binds a token to this origin, the gateway issuer, the human and the
-// gateway login session. Fields are length-prefixed so none can bleed into
+// csrfMAC binds a token to the auth mode, this origin, the gateway issuer,
+// the human and the gateway login session (both empty in headers mode). Fields are length-prefixed so none can bleed into
 // another, and the label separates this from any future token use.
 func (s *Server) csrfMAC(id human, expiry uint64) []byte {
 	mac := hmac.New(sha256.New, s.csrfKey)
 	var buf [8]byte
 	binary.BigEndian.PutUint64(buf[:], expiry)
-	for _, field := range []string{"term-relay websocket csrf v1", s.cfg.PublicOrigin, s.cfg.Issuer, id.subject, id.session, string(buf[:])} {
+	for _, field := range []string{"term-relay websocket csrf v1", s.cfg.AuthMode, s.cfg.PublicOrigin, s.cfg.Issuer, id.subject, id.session, string(buf[:])} {
 		var n [4]byte
 		binary.BigEndian.PutUint32(n[:], uint32(len(field)))
 		mac.Write(n[:])

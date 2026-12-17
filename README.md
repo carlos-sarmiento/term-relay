@@ -9,6 +9,35 @@ Term Relay is an MIT-licensed fork of muxterm, starting at
 notice are preserved. The fork lives at
 [carlos-sarmiento/term-relay](https://github.com/carlos-sarmiento/term-relay).
 
+## Quick start
+
+Try it locally without a proxy, using the isolated debug container (Docker and
+Compose required). It runs with `--dev-no-auth`, so never expose it beyond
+your own machine:
+
+```sh
+docker compose -f docker-compose.debug.yml up --build
+# open http://localhost:18321
+```
+
+To run it for real, build the binary, put it behind a reverse proxy that does
+the login, and tell Term Relay which headers that proxy sets:
+
+```sh
+make build
+mkdir -p ~/.config/term-relay
+cp deployment/term-relay.headers.example.yaml ~/.config/term-relay/config.yaml
+# edit public_origin, trusted_proxy_ips, the header names and allowed_groups
+./bin/term-relay sessiond &
+./bin/term-relay serve --config ~/.config/term-relay/config.yaml
+```
+
+`auth_mode: headers` works with any forward-auth proxy that overwrites a user
+header and a groups header on every request, such as Traefik, Caddy or nginx
+forward auth in front of Authelia, authentik or oauth2-proxy. The header names
+differ per proxy; [deployment/README.md](deployment/README.md) lists them,
+along with the trust boundary, systemd user units and a Traefik example.
+
 ## What remains
 
 - A separate PTY daemon that survives browser and web-server disconnects.
@@ -88,24 +117,36 @@ Tags and release names use `vYYYY.MM.DD[.N]`. These are standalone
 application releases, not Go module versions; install a binary archive or
 build a checkout instead of using `go install ...@version`.
 `make release` builds Linux amd64/arm64 archives plus `SHA256SUMS` in
-`dist/` locally.
+`dist/` locally; archives include the binary, licenses and deployment examples.
+GitHub Actions runs `make check` and the secret scan on pushes to `main` and
+on pull requests.
 
-## Run behind Traefik and forward auth
+## Run behind a forward-auth proxy
 
-See [deployment/README.md](deployment/README.md). Traefik requires a browser
-client certificate verified by your client CA, and the gateway's
-`forward-auth@file` middleware requires an OIDC login. Term Relay only
-accepts requests whose socket peer is one of the explicitly configured proxy
-IPs. It does not check the request Host: Traefik has already routed on it, so
-an alias or internal name gets the same answer. It requires the gateway's
-verified human identity from the configured `issuer` and membership in one of
-`allowed_groups`. It does not pin or read client certificates.
+See [deployment/README.md](deployment/README.md). Term Relay does no login of
+its own. A reverse proxy authenticates the browser and forwards the user's
+identity in headers. Term Relay only accepts requests whose socket peer is one
+of the explicitly configured proxy IPs, then requires a verified identity and
+membership in one of `allowed_groups`. It does not check the request Host: the
+proxy has already routed on it, so an alias or internal name gets the same
+answer. It does not pin or read client certificates; add mutual TLS at the
+proxy if you want it.
+
+Two identity contracts are supported (`auth_mode`):
+
+- `headers`: one user header and one groups header with names you choose.
+  This fits oauth2-proxy, Authelia, authentik and similar proxies.
+- `gateway` (the default): a stricter `X-Auth-*` contract with an issuer and a
+  login-session ID, documented in deployment/README.md. WebSocket CSRF tokens
+  are then bound to the login session as well as the user.
 
 Configuration is YAML. TOML is no longer read: `serve` refuses a `.toml` path,
 and unknown keys such as the retired `allowed_users` and
 `allowed_client_certificate_sha256` are errors. Configure
-[deployment/term-relay.example.yaml](deployment/term-relay.example.yaml), then
-run two independent processes as an unprivileged user:
+[deployment/term-relay.headers.example.yaml](deployment/term-relay.headers.example.yaml)
+or [deployment/term-relay.example.yaml](deployment/term-relay.example.yaml), then
+run two independent processes as an unprivileged user (the one whose shells
+you want):
 
 ```sh
 ./bin/term-relay sessiond
@@ -122,15 +163,16 @@ account and all terminals; this is not a multi-tenant service.
 
 The web service fails closed if authentication settings are missing. There is
 no `--no-auth`, localhost exemption or direct-login route. The backend must only
-be reachable through the configured Traefik path; use a firewall and an exact
+be reachable through the configured proxy; use a firewall and an exact
 proxy address. An optional proxy-injected secret provides another check.
 
 WebSockets require the exact configured Origin and a CSRF token bound to the
-gateway login session; the UI fetches a fresh token before each connection.
+user (and, in gateway mode, the login session); the UI fetches a fresh token
+before each connection.
 Healthy connections have no application-imposed lifetime limit; ping/pong
 checks detect broken connections, and the UI reconnects after genuine transport
 or service interruptions without restarting shells. Revocation depends on
-the gateway's session policy; removing an IdP session or group membership does
+the proxy's session policy; removing an IdP session or group membership does
 not close an already accepted WebSocket. Closing the browser tab detaches it;
 it does not log out of the identity provider.
 
@@ -160,5 +202,10 @@ The frontend is intentionally small and has been rebuilt around the retained
 daemon protocol. Upstream drag-and-drop docking, mobile native apps, and service
 installers are outside this fork's scope.
 
-Treat upstream changes as individually reviewed patches. The fork's remote
-is `https://github.com/carlos-sarmiento/term-relay.git`.
+Treat upstream changes as individually reviewed patches.
+
+## Security and licence
+
+Report vulnerabilities as described in [SECURITY.md](SECURITY.md). Term Relay
+is MIT-licensed; see [LICENSE](LICENSE). The bundled Hack Nerd Font licences are
+in `web/public/assets/licenses/`.

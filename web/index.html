@@ -6,9 +6,10 @@
   <meta name="color-scheme" content="light dark">
   <title>Term Relay</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-  <!-- Browsers fetch manifests without credentials by default. Without the
-       client certificate and the gateway cookie the request is refused, so
-       Chrome never sees the manifest and does not offer to install the app. -->
+  <!-- Browsers fetch manifests without credentials by default. Without
+       credentials (the proxy's session cookie and any client certificate) a
+       forward-auth proxy refuses the request, so Chrome never sees the
+       manifest and does not offer to install the app. -->
   <link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
 </head>
 <body>

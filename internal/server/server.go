@@ -1,4 +1,4 @@
-// Package server serves Term Relay behind an authenticating Traefik proxy.
+// Package server serves Term Relay behind an authenticating reverse proxy.
 package server
 
 import (
@@ -55,8 +55,40 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 	if u.Scheme != "https" && !(u.Scheme == "http" && (ip.IsLoopback() || cfg.DevNoAuth)) {
 		return nil, errors.New("public_origin must use HTTPS")
 	}
-	if !cfg.DevNoAuth && (len(cfg.TrustedProxyIPs) == 0 || cfg.Issuer == "") || cfg.SessionSocket == "" {
-		return nil, errors.New("trusted_proxy_ips, issuer and session_socket are required")
+	if cfg.AuthMode == "" {
+		cfg.AuthMode = authGateway
+	}
+	switch cfg.AuthMode {
+	case authGateway:
+		if cfg.UserHeader != "" || cfg.GroupsHeader != "" || cfg.GroupsSeparator != "" || cfg.NameHeader != "" {
+			return nil, errors.New("user_header, groups_header, groups_separator and name_header apply only to auth_mode: headers")
+		}
+		if !cfg.DevNoAuth && (len(cfg.TrustedProxyIPs) == 0 || cfg.Issuer == "") || cfg.SessionSocket == "" {
+			return nil, errors.New("trusted_proxy_ips, issuer and session_socket are required")
+		}
+	case authHeaders:
+		if cfg.Issuer != "" {
+			return nil, errors.New("issuer applies only to auth_mode: gateway")
+		}
+		if cfg.GroupsSeparator == "" {
+			cfg.GroupsSeparator = defaultSeparator
+		}
+		if len(cfg.GroupsSeparator) != 1 || strings.TrimSpace(cfg.GroupsSeparator) == "" || !plainValue(cfg.GroupsSeparator) {
+			return nil, errors.New("groups_separator must be one printable character")
+		}
+		for name, v := range map[string]string{"user_header": cfg.UserHeader, "groups_header": cfg.GroupsHeader, "name_header": cfg.NameHeader} {
+			if (v != "" || name != "name_header") && !headerName.MatchString(v) {
+				return nil, fmt.Errorf("%s must be an HTTP header name", name)
+			}
+		}
+		if strings.EqualFold(cfg.UserHeader, cfg.GroupsHeader) {
+			return nil, errors.New("user_header and groups_header must differ")
+		}
+		if !cfg.DevNoAuth && len(cfg.TrustedProxyIPs) == 0 || cfg.SessionSocket == "" {
+			return nil, errors.New("trusted_proxy_ips and session_socket are required")
+		}
+	default:
+		return nil, errors.New("auth_mode must be gateway or headers")
 	}
 	if cfg.Issuer != "" {
 		v, err := url.Parse(cfg.Issuer)
@@ -84,7 +116,11 @@ func New(cfg Config, assets fs.FS, proxyToken []byte) (*Server, error) {
 		s.peers[addr.Unmap()] = true
 	}
 	for i, v := range cfg.AllowedGroups {
-		if !groupName.MatchString(v) {
+		if cfg.AuthMode == authHeaders {
+			if !plainValue(v) || strings.TrimSpace(v) != v || strings.Contains(v, cfg.GroupsSeparator) {
+				return nil, fmt.Errorf("invalid allowed_groups[%d]: must be a trimmed group name without the groups_separator", i)
+			}
+		} else if !groupName.MatchString(v) {
 			return nil, fmt.Errorf("invalid allowed_groups[%d]: group names match %s", i, groupName)
 		}
 		s.groups[v] = true
@@ -158,13 +194,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorize applies the proxy and identity boundary in order: trusted socket
-// peer, optional proxy token, the gateway human identity, then allowed group.
+// peer, optional proxy token, the verified human identity, then allowed group.
 // The exact socket peer is the whole network trust boundary. A service reached
-// only through Traefik must never reject a request by Host: Traefik owns routing
-// and Host is attacker-controllable browser data, not a secret, so an exact
-// Host compare only breaks internal names, ports and casing. Identity and
-// group-header failures are 401; a well-formed non-member is 403. Client
-// certificates are Traefik's concern alone.
+// only through a reverse proxy must never reject a request by Host: the proxy
+// owns routing and Host is attacker-controllable browser data, not a secret,
+// so an exact Host compare only breaks internal names, ports and casing.
+// Identity and group-header failures are 401; a well-formed non-member is 403.
+// Client certificates are the proxy's concern alone.
 func (s *Server) authorize(w http.ResponseWriter, r *http.Request) (human, bool) {
 	if s.cfg.DevNoAuth {
 		if r.Host == "" {
@@ -203,9 +239,9 @@ func (s *Server) authorize(w http.ResponseWriter, r *http.Request) (human, bool)
 		writeError(w, http.StatusUnauthorized, "authentication_required")
 		return human{}, false
 	}
-	groups, ok := parseGroups(r.Header)
-	if !ok { // A gateway contract violation, not a missing group.
-		log.Printf("web: refused %s: malformed X-Auth-Groups", id.principal())
+	groups, ok := s.groupsOf(r.Header)
+	if !ok { // A proxy contract violation, not a missing group.
+		log.Printf("web: refused %s: malformed groups header", id.principal())
 		writeError(w, http.StatusUnauthorized, "authentication_required")
 		return human{}, false
 	}

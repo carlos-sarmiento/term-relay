@@ -19,12 +19,25 @@ type Config struct {
 	PublicOrigin    string   `yaml:"public_origin"`
 	DevOrigins      []string `yaml:"dev_origins"`
 	TrustedProxyIPs []string `yaml:"trusted_proxy_ips"`
+	// Identity header contract the proxy speaks: "gateway" (the default: the
+	// X-Auth-* headers described in deployment/README.md) or "headers" (one
+	// user header and one groups header, as sent by common forward-auth
+	// proxies such as oauth2-proxy, Authelia or authentik).
+	AuthMode string `yaml:"auth_mode"`
 	// Exact X-Auth-Issuer that the gateway asserts for verified humans.
+	// Required in gateway mode, refused in headers mode.
 	Issuer string `yaml:"issuer"`
-	// Exact, case-sensitive identity provider group names. A human in any listed group
-	// is admitted; an empty or missing list admits nobody.
+	// Headers mode only: the header carrying the signed-in user, the header
+	// carrying their groups, the separator between groups (default ","), and
+	// an optional display-name header used for audit logs only.
+	UserHeader      string `yaml:"user_header"`
+	GroupsHeader    string `yaml:"groups_header"`
+	GroupsSeparator string `yaml:"groups_separator"`
+	NameHeader      string `yaml:"name_header"`
+	// Exact, case-sensitive identity provider group names. A human in any
+	// listed group is admitted; an empty or missing list admits nobody.
 	AllowedGroups []string `yaml:"allowed_groups"`
-	// Optional defense in depth: Traefik overwrites X-Term-Relay-Proxy-Token.
+	// Optional defense in depth: the proxy overwrites X-Term-Relay-Proxy-Token.
 	ProxyTokenFile string `yaml:"proxy_token_file"`
 	DevNoAuth      bool   `yaml:"dev_no_auth"`
 	SessionSocket  string `yaml:"session_socket"`

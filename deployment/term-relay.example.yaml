@@ -8,8 +8,8 @@ trusted_proxy_ips: [192.0.2.2]
 
 # Exact X-Auth-Issuer that the gateway asserts for verified humans.
 issuer: https://id.example.test
-# Exact, case-sensitive identity provider group names admitted to the terminals. An
-# empty or missing list admits nobody.
+# Exact, case-sensitive identity provider group names admitted to the
+# terminals. An empty or missing list admits nobody.
 allowed_groups: [admins]
 
 # Default session socket follows XDG_RUNTIME_DIR. Set this only when needed:

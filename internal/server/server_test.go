@@ -231,6 +231,125 @@ func TestGatewayIdentity(t *testing.T) {
 	}
 }
 
+func headersConfig() Config {
+	cfg := testConfig()
+	cfg.AuthMode, cfg.Issuer = "headers", ""
+	cfg.UserHeader, cfg.GroupsHeader, cfg.NameHeader = "X-Forwarded-User", "X-Forwarded-Groups", "X-Forwarded-Preferred-Username"
+	cfg.AllowedGroups = []string{"admins", "Terminal Users"}
+	return cfg
+}
+
+func headersRequest() *http.Request {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "192.0.2.2:1234"
+	r.Host = "terminal.example.test"
+	r.Header.Set("X-Forwarded-User", "alice@example.test")
+	r.Header.Set("X-Forwarded-Groups", "staff,admins")
+	r.Header.Set("X-Forwarded-Preferred-Username", "alice")
+	return r
+}
+
+func TestHeadersModeIdentity(t *testing.T) {
+	s := testServer(t, headersConfig())
+	for _, tc := range []struct {
+		name   string
+		mutate func(*http.Request)
+		status int
+	}{
+		{"member", func(r *http.Request) {}, 200},
+		{"untrusted peer", func(r *http.Request) { r.RemoteAddr = "192.0.2.9:1234" }, 401},
+		{"missing user", func(r *http.Request) { r.Header.Del("X-Forwarded-User") }, 401},
+		{"empty user", func(r *http.Request) { r.Header.Set("X-Forwarded-User", "") }, 401},
+		{"duplicate user", func(r *http.Request) { r.Header.Add("X-Forwarded-User", "mallory") }, 401},
+		{"control character in user", func(r *http.Request) { r.Header.Set("X-Forwarded-User", "ab") }, 401},
+		{"overlong user", func(r *http.Request) { r.Header.Set("X-Forwarded-User", strings.Repeat("u", 257)) }, 401},
+		{"gateway headers do not count", func(r *http.Request) {
+			r.Header.Del("X-Forwarded-User")
+			for k, v := range identityHeaders() {
+				if k != "X-Forwarded-User" {
+					r.Header[k] = v
+				}
+			}
+		}, 401},
+		{"missing groups admits nobody", func(r *http.Request) { r.Header.Del("X-Forwarded-Groups") }, 403},
+		{"empty groups", func(r *http.Request) { r.Header.Set("X-Forwarded-Groups", "") }, 403},
+		{"duplicate groups header", func(r *http.Request) { r.Header.Add("X-Forwarded-Groups", "admins") }, 401},
+		{"spaces and empty entries are trimmed", func(r *http.Request) { r.Header.Set("X-Forwarded-Groups", " staff , ,admins ") }, 200},
+		{"group with a space", func(r *http.Request) { r.Header.Set("X-Forwarded-Groups", "Terminal Users") }, 200},
+		{"group match is case-sensitive", func(r *http.Request) { r.Header.Set("X-Forwarded-Groups", "Admins") }, 403},
+		{"too many groups", func(r *http.Request) {
+			groups := make([]string, 257)
+			for i := range groups {
+				groups[i] = fmt.Sprint("g", i)
+			}
+			r.Header.Set("X-Forwarded-Groups", strings.Join(groups, ","))
+		}, 401},
+		{"oversized groups header", func(r *http.Request) { r.Header.Set("X-Forwarded-Groups", "admins,"+strings.Repeat("g", 8192)) }, 401},
+		{"missing display name is fine", func(r *http.Request) { r.Header.Del("X-Forwarded-Preferred-Username") }, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := headersRequest()
+			tc.mutate(r)
+			if w := serve(s, r); w.Code != tc.status {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body)
+			}
+		})
+	}
+}
+
+func TestHeadersModeSeparatorAndCSRF(t *testing.T) {
+	cfg := headersConfig()
+	cfg.GroupsSeparator = "|"
+	s := testServer(t, cfg)
+	r := headersRequest()
+	r.Header.Set("X-Forwarded-Groups", "staff|admins")
+	if w := serve(s, r); w.Code != 200 {
+		t.Fatalf("separator not honoured: %d", w.Code)
+	}
+	alice := human{subject: "alice@example.test"}
+	token, _ := s.issueCSRF(alice)
+	if !s.validCSRF(alice, token) {
+		t.Fatal("headers-mode token rejected for its own user")
+	}
+	if s.validCSRF(human{subject: "bob@example.test"}, token) {
+		t.Fatal("headers-mode token accepted for another user")
+	}
+	// A token is bound to the mode: a gateway server with the same key and
+	// origin must not accept it.
+	g := testServer(t, testConfig())
+	g.csrfKey = s.csrfKey
+	if g.validCSRF(alice, token) {
+		t.Fatal("token crossed auth modes")
+	}
+}
+
+func TestHeadersModeConfiguration(t *testing.T) {
+	for name, mutate := range map[string]func(*Config){
+		"unknown mode":           func(c *Config) { c.AuthMode = "oidc" },
+		"issuer in headers mode": func(c *Config) { c.Issuer = testIssuer },
+		"no user header":         func(c *Config) { c.UserHeader = "" },
+		"no groups header":       func(c *Config) { c.GroupsHeader = "" },
+		"bad header name":        func(c *Config) { c.UserHeader = "X User" },
+		"same header twice":      func(c *Config) { c.GroupsHeader = "x-forwarded-user" },
+		"long separator":         func(c *Config) { c.GroupsSeparator = ";;" },
+		"space separator":        func(c *Config) { c.GroupsSeparator = " " },
+		"untrimmed group":        func(c *Config) { c.AllowedGroups = []string{" admins"} },
+		"group with separator":   func(c *Config) { c.AllowedGroups = []string{"a,b"} },
+		"no trusted proxy":       func(c *Config) { c.TrustedProxyIPs = nil },
+	} {
+		c := headersConfig()
+		mutate(&c)
+		if _, err := New(c, fstest.MapFS{}, nil); err == nil {
+			t.Fatalf("%s: accepted invalid configuration", name)
+		}
+	}
+	gw := testConfig()
+	gw.UserHeader = "X-Forwarded-User"
+	if _, err := New(gw, fstest.MapFS{}, nil); err == nil {
+		t.Fatal("gateway mode accepted a headers-mode setting")
+	}
+}
+
 func TestEmptyAllowedGroupsAdmitsNobody(t *testing.T) {
 	for _, groups := range [][]string{nil, {}} {
 		cfg := testConfig()
@@ -618,7 +737,7 @@ func TestLoadConfigNeverRepeatsSuppliedText(t *testing.T) {
 
 // The shipped examples must stay loadable and accepted by New.
 func TestShippedConfigurations(t *testing.T) {
-	for _, path := range []string{"../../deployment/term-relay.example.yaml", "../../docker/debug.yaml"} {
+	for _, path := range []string{"../../deployment/term-relay.example.yaml", "../../deployment/term-relay.headers.example.yaml", "../../docker/debug.yaml"} {
 		cfg, err := LoadConfig(path)
 		if err != nil {
 			t.Fatal(err)

@@ -28,8 +28,9 @@ restart. The writable data directory supports the default `1000:1000` identity
 and arbitrary nonzero UID/GID overrides. Bind-mounted data directories must
 already permit the chosen identity to write.
 
-`Dockerfile.debug.dockerignore` excludes host dependencies and generated output; the image builds the frontend using its locked `npm ci`
-installation. No deployment or persistent stack is needed for validation.
+`Dockerfile.debug.dockerignore` excludes host dependencies and generated output;
+the image builds the frontend using its locked `npm ci` installation. No
+deployment or persistent stack is needed for validation.
 
 ## Disposable validation
 

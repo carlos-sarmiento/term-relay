@@ -1,5 +1,6 @@
 # Traefik file-provider configuration for a native Term Relay process.
-# Replace the hostname, backend address and CA path with the deployment values.
+# Replace the hostname, backend address, auth endpoint and header names with
+# your deployment's values.
 http:
   routers:
     term-relay:
@@ -8,19 +9,33 @@ http:
         - websecure
       service: term-relay
       middlewares:
-        - forward-auth@file
-      tls:
-        options: term-relay-mtls
+        - term-relay-auth
+      # For optional mutual TLS, use: tls: {options: term-relay-mtls}
+      tls: {}
+  middlewares:
+    term-relay-auth:
+      forwardAuth:
+        # Authelia shown; for authentik or oauth2-proxy use their auth
+        # endpoint and the header names listed in deployment/README.md.
+        address: http://authelia:9091/api/authz/forward-auth
+        trustForwardHeader: true
+        # Traefik deletes each listed header from the client request before
+        # copying the auth response, so a browser cannot supply them.
+        authResponseHeaders:
+          - Remote-User
+          - Remote-Groups
+          - Remote-Name
   services:
     term-relay:
       loadBalancer:
         passHostHeader: true
         servers:
           - url: http://BACKEND_PRIVATE_ADDRESS:8321
-tls:
-  options:
-    term-relay-mtls:
-      clientAuth:
-        caFiles:
-          - /etc/traefik/client-ca.crt
-        clientAuthType: RequireAndVerifyClientCert
+# Optional mutual TLS for browsers with a client certificate from your CA.
+# tls:
+#   options:
+#     term-relay-mtls:
+#       clientAuth:
+#         caFiles:
+#           - /etc/traefik/client-ca.crt
+#         clientAuthType: RequireAndVerifyClientCert

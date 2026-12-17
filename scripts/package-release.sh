@@ -3,6 +3,10 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 version=$(tr -d '[:space:]' < VERSION)
+if ! [[ $version =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}(\.[1-9][0-9]*)?$ ]]; then
+    echo "VERSION must be YYYY.MM.DD or YYYY.MM.DD.N, got '$version'" >&2
+    exit 1
+fi
 mkdir -p dist
 for arch in amd64 arm64; do
     stage="dist/stage-linux-${arch}"
